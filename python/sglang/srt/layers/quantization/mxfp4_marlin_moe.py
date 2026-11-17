@@ -29,14 +29,12 @@ def _supports_mxfp4_marlin_sm() -> bool:
 
 
 def build_marlin_moe_quant_info(layer: Module) -> MarlinMoeQuantInfo:
-    """Build the Marlin quant_info for an MXFP4 MoE layer.
+    """给各类 MXFP4 专家层提供同一份 Marlin 权重参数。
 
-    Single source for the runner inputs shared by the marlin path of
-    ``Mxfp4MoEMethod.apply`` and :class:`Mxfp4MarlinMoEMethod`, including
-    the dispatcher's EP mapping (global -> local expert ids) when EP is on.
+    StandardDispatcher 已把路由 ID 转换为本地编号。Marlin 用权重的
+    本地专家数分桶，同时保留映射对象，让内核按专家并行规则屏蔽 `-1`。
     """
     expert_map = getattr(layer.dispatcher, "local_expert_mapping", None)
-    global_num_experts = layer.dispatcher.num_experts if expert_map is not None else -1
     return MarlinMoeQuantInfo(
         w13_qweight=layer.w13_weight,
         w2_qweight=layer.w2_weight,
@@ -49,7 +47,6 @@ def build_marlin_moe_quant_info(layer: Module) -> MarlinMoeQuantInfo:
         w13_bias=getattr(layer, "w13_weight_bias", None),
         w2_bias=getattr(layer, "w2_weight_bias", None),
         expert_map=expert_map,
-        global_num_experts=global_num_experts,
     )
 
 
