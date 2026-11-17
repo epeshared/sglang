@@ -625,6 +625,90 @@ class DaemonBackend:
             spec.intermediate_size,
         )
 
+    def register_mxfp4_layer(
+        self,
+        spec: LayerSpec,
+        *,
+        gate_up_packed: torch.Tensor,
+        down_packed: torch.Tensor,
+        gate_up_scale: torch.Tensor,
+        down_scale: torch.Tensor,
+        swiglu_limit: float = float("inf"),
+    ) -> None:
+        """流式上传单层本地 MXFP4 专家至守护进程并就地融合转换为逐通道 INT8（含 swiglu_limit）。"""
+        if not self._initialized:
+            raise RuntimeError(
+                "DaemonBackend: init_runtime() must be called before register_mxfp4_layer()"
+            )
+        if self._slot_id < 0:
+            return
+        if spec.layer_id in self._layers:
+            raise RuntimeError(
+                f"DaemonBackend: layer {spec.layer_id} already registered"
+            )
+
+        from sglang.srt.eplb.cpu_offload.engine import (
+            daemon_loads_weights_from_disk,
+        )
+
+        if daemon_loads_weights_from_disk():
+            raise RuntimeError(
+                "MXFP4 专家当前仅支持按活跃 rank 在线流式转换，不支持 CPU_OFFLOAD_DAEMON_LOADS_WEIGHTS=1"
+            )
+
+        local_numa = self._config.numa_for_rank(
+            self._host_rank,
+            world_size=self._world_size,
+            num_numa_nodes=self._num_numa_nodes,
+        )
+        active = self._config.active_ranks_on_numa(
+            local_numa,
+            world_size=self._world_size,
+            num_numa_nodes=self._num_numa_nodes,
+        )
+        if len(active) > 1:
+            raise RuntimeError(
+                "同一 CPU 守护进程不能共享不同 rank 的局部 MXFP4 专家权重；"
+                "请确保每个 NUMA 守护进程最多绑定一个活跃 CPU rank"
+            )
+
+        rm = self._remote_moe_cls(
+            slot_handle=self._slot_handle,
+            layer_id=spec.layer_id,
+            expert_num=spec.num_experts,
+            num_experts_per_tok=spec.num_experts_per_tok,
+            hidden_size=spec.hidden_size,
+            intermediate_size=spec.intermediate_size,
+            norm_topk_prob=spec.norm_topk_prob,
+            n_group=spec.n_group,
+            topk_group=spec.topk_group,
+            shm_prefix=self._config.cpu_offload_shm_prefix,
+        )
+        rm.set_mxfp4_weights(
+            gate_up_packed,
+            down_packed,
+            gate_up_scale,
+            down_scale,
+            swiglu_limit,
+            tp_size=1,
+            tp_rank=0,
+        )
+        rm.enable_kernel_path()
+
+        self._layers[spec.layer_id] = rm
+        self._layer_specs[spec.layer_id] = spec
+        # MXFP4 流式协议在应答前已由守护进程完成转换并解除映射，无需在 Python 进程常驻保留副本。
+        self._weight_retain[spec.layer_id] = LayerWeights()
+        logger.debug(
+            "[cpu_offload][daemon] registered mxfp4 layer=%d E=%d K=%d H=%d I=%d swiglu_limit=%s",
+            spec.layer_id,
+            spec.num_experts,
+            spec.num_experts_per_tok,
+            spec.hidden_size,
+            spec.intermediate_size,
+            swiglu_limit,
+        )
+
     # ------------------------------------------------------------------
     # Hot path
     # ------------------------------------------------------------------

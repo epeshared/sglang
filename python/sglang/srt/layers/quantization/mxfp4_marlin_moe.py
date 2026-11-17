@@ -189,6 +189,11 @@ class Mxfp4MarlinMoEMethod:
         )
         if self.runner.config.gemm1_alpha is not None:
             deinterleave_moe_mxfp4_w13_for_marlin(layer)
+        from sglang.srt.eplb.cpu_offload.model_load_hook import (
+            maybe_register_mxfp4_moe_layer_before_marlin,
+        )
+
+        maybe_register_mxfp4_moe_layer_before_marlin(layer)
         prepare_moe_mxfp4_layer_for_marlin(layer)
         layer._dsv4_mxfp4_backend = "marlin"
 

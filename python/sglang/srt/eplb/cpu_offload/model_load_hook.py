@@ -73,6 +73,156 @@ def _gather_layer_weights(experts) -> Optional[dict]:
     }
 
 
+def _to_cpu_uint8_contig(t) -> torch.Tensor:
+    """将 GPU/CPU 上的 1 字节打包权重或 E8M0 缩放张量转为连续 CPU uint8 视图。"""
+    if isinstance(t, torch.nn.Parameter):
+        t = t.data
+    t = t.detach()
+    if t.element_size() != 1:
+        raise ValueError(
+            f"MXFP4 权重或缩放张量元素宽度必须为 1 字节，实际 dtype={t.dtype}"
+        )
+    t_u8 = t.view(torch.uint8)
+    if t_u8.device.type != "cpu":
+        t_u8 = t_u8.to("cpu", non_blocking=False)
+    return t_u8.contiguous()
+
+
+def maybe_register_mxfp4_moe_layer_before_marlin(layer) -> bool:
+    """在 Marlin 原地瓦片重排前，将活跃 rank 的本地 MXFP4 专家流式上传至 cpu_expertd。
+
+    必须在 ``deinterleave_moe_mxfp4_w13_for_marlin``（若有）之后、
+    ``prepare_moe_mxfp4_layer_for_marlin`` 之前调用，此时 ``w13_weight`` /
+    ``w2_weight`` 仍保持线性行主序 ``[w1; w3]`` 与 ``w2``，缩放仍为原始 E8M0 字节。
+    未启用双环路或非活跃 rank 直接返回 ``False``，零额外内存开销。
+    """
+    from sglang.srt.eplb.cpu_offload import get_cpu_offload_runtime
+    from sglang.srt.eplb.cpu_offload.engine import (
+        LayerSpec,
+        daemon_loads_weights_from_disk,
+    )
+
+    runtime = get_cpu_offload_runtime()
+    if runtime is None or not runtime.is_active_locally():
+        return False
+    if getattr(layer, "is_draft", False):
+        return False
+
+    layer_id = getattr(layer, "layer_id", None)
+    if not isinstance(layer_id, int) or layer_id < 0:
+        mrc = getattr(layer, "moe_runner_config", None)
+        layer_id = getattr(mrc, "layer_id", None) if mrc is not None else None
+    if not isinstance(layer_id, int) or layer_id < 0:
+        return False
+
+    if daemon_loads_weights_from_disk():
+        raise RuntimeError(
+            "cpu_offload: MXFP4 Marlin 专家暂不支持 CPU_OFFLOAD_DAEMON_LOADS_WEIGHTS=1"
+        )
+    if int(getattr(layer, "num_fused_shared_experts", 0) or 0) > 0:
+        raise RuntimeError(
+            f"cpu_offload: layer {layer_id} 含融合共享专家，MXFP4 流式导出不支持"
+        )
+
+    num_experts = int(
+        getattr(layer, "num_local_experts", None)
+        or getattr(layer, "num_experts", 0)
+    )
+    if num_experts <= 0:
+        raise RuntimeError(
+            f"cpu_offload: MXFP4 layer {layer_id} 缺少有效的本地专家数量"
+        )
+
+    mrc = getattr(layer, "moe_runner_config", None)
+    top_k = int(getattr(layer, "top_k", 0) or 0)
+    if top_k <= 0 and mrc is not None:
+        top_k = int(getattr(mrc, "top_k", 0) or 0)
+    if top_k <= 0:
+        raise RuntimeError(f"cpu_offload: MXFP4 layer {layer_id} 缺少有效的 top_k")
+
+    hidden_size = int(
+        getattr(layer, "hidden_size_unpadded", 0)
+        or getattr(layer, "hidden_size", 0)
+    )
+    intermediate = int(
+        getattr(layer, "intermediate_size_per_partition", 0)
+        or getattr(layer, "intermediate_size", 0)
+    )
+    if hidden_size <= 0 or intermediate <= 0 or hidden_size % 32 != 0 or intermediate % 32 != 0:
+        raise RuntimeError(
+            f"cpu_offload: MXFP4 layer {layer_id} 逻辑尺寸非法 H={hidden_size} I={intermediate}"
+        )
+
+    w13 = getattr(layer, "w13_weight", None)
+    w2 = getattr(layer, "w2_weight", None)
+    w13_scale = getattr(layer, "w13_weight_scale_inv", None)
+    if w13_scale is None:
+        w13_scale = getattr(layer, "w13_weight_scale", None)
+    w2_scale = getattr(layer, "w2_weight_scale_inv", None)
+    if w2_scale is None:
+        w2_scale = getattr(layer, "w2_weight_scale", None)
+    if w13 is None or w2 is None or w13_scale is None or w2_scale is None:
+        raise RuntimeError(
+            f"cpu_offload: MXFP4 layer {layer_id} 缺少重排前的原始权重或 E8M0 缩放张量"
+        )
+
+    raw_limit = getattr(mrc, "swiglu_limit", None) if mrc is not None else None
+    if raw_limit is None:
+        raw_limit = getattr(layer, "swiglu_clamp_limit", None)
+    swiglu_limit = float("inf") if raw_limit is None else float(raw_limit)
+
+    engine = runtime.engine
+    engine.init_runtime()
+    if len(engine.registered_layers()) == 0:
+        _assert_expert_block_sources_agree(layer, runtime.local_rank)
+
+    # 若 create_weights 对齐填充了尾部列/行，仅截取真实逻辑维度切片后拷至 CPU。
+    gu_u8 = _to_cpu_uint8_contig(w13[:, : 2 * intermediate, : hidden_size // 2])
+    dn_u8 = _to_cpu_uint8_contig(w2[:, :hidden_size, : intermediate // 2])
+    gus_u8 = _to_cpu_uint8_contig(
+        w13_scale[:, : 2 * intermediate, : hidden_size // 32]
+    )
+    dns_u8 = _to_cpu_uint8_contig(
+        w2_scale[:, :hidden_size, : intermediate // 32]
+    )
+
+    spec = LayerSpec(
+        layer_id=layer_id,
+        num_experts=num_experts,
+        num_experts_per_tok=top_k,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate,
+        norm_topk_prob=True,
+        n_group=1,
+        topk_group=1,
+        expert_id_offset=int(getattr(layer, "moe_ep_rank", 0)) * num_experts,
+    )
+    engine.register_mxfp4_layer(
+        spec,
+        gate_up_packed=gu_u8,
+        down_packed=dn_u8,
+        gate_up_scale=gus_u8,
+        down_scale=dns_u8,
+        swiglu_limit=swiglu_limit,
+    )
+    layer._cpu_offload_preregistered = True
+
+    done_count = len(engine.registered_layers())
+    if done_count == 1 or done_count % 8 == 0:
+        logger.info(
+            "[cpu_offload] streamed MXFP4 layer %d to daemon before Marlin repack "
+            "(E_local=%d K=%d H=%d I=%d swiglu_limit=%s, registered=%d)",
+            layer_id,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate,
+            swiglu_limit,
+            done_count,
+        )
+    return True
+
+
 def _to_cpu_contig(t) -> torch.Tensor:
     """Detach, move to CPU, force contiguous. Cheap if already CPU."""
     if isinstance(t, torch.nn.Parameter):
@@ -209,6 +359,16 @@ def register_model_moe_layers(model, runtime) -> int:
         if not isinstance(layer_id, int):
             # MoE block without explicit layer_id — best-effort skip.
             skipped_no_layer_id += 1
+            continue
+
+        if getattr(experts, "_cpu_offload_preregistered", False):
+            if not engine.has_layer(layer_id):
+                raise RuntimeError(
+                    f"cpu_offload: layer {layer_id} 标记为已在重排前预注册，但引擎未持有该层"
+                )
+            if registered == 0:
+                _assert_expert_block_sources_agree(experts, local_rank)
+            registered += 1
             continue
 
         bundle = _gather_layer_weights(experts)

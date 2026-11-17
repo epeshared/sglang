@@ -328,6 +328,31 @@ class CpuOffloadEngine:
         self._layers[spec.layer_id] = moe
         self._layer_specs[spec.layer_id] = spec
 
+    def register_mxfp4_layer(
+        self,
+        spec: LayerSpec,
+        *,
+        gate_up_packed: torch.Tensor,
+        down_packed: torch.Tensor,
+        gate_up_scale: torch.Tensor,
+        down_scale: torch.Tensor,
+        swiglu_limit: float = float("inf"),
+    ) -> None:
+        """通过守护进程协议 v3 流式上传单层本地 MXFP4 专家权重。"""
+        if self._daemon is None:
+            raise RuntimeError(
+                "CpuOffloadEngine.register_mxfp4_layer requires the daemon backend"
+            )
+        self._daemon.register_mxfp4_layer(
+            spec,
+            gate_up_packed=gate_up_packed,
+            down_packed=down_packed,
+            gate_up_scale=gate_up_scale,
+            down_scale=down_scale,
+            swiglu_limit=swiglu_limit,
+        )
+        self._layer_specs[spec.layer_id] = spec
+
     # ------------------------------------------------------------------
     # Pinned IO buffers (one per layer; reused every step)
     # ------------------------------------------------------------------

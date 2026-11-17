@@ -97,8 +97,11 @@ class RunnerView:
             "present" if getattr(rt.engine, "_daemon", None) else "absent",
         )
 
-        # Get model parameters for buffer sizing
-        hf_cfg = self.model_config.hf_config
+        # Get model parameters for buffer sizing (兼容 V4.1 等嵌套在 hf_text_config 下的多模态外壳)
+        hf_cfg = (
+            getattr(self.model_config, "hf_text_config", None)
+            or self.model_config.hf_config
+        )
         hidden_size = getattr(hf_cfg, "hidden_size", 7168)
         topk = getattr(hf_cfg, "num_experts_per_tok", 8)
         _raw_max_hits = getattr(self.server_args, "cpu_offload_max_hits", 0)
@@ -202,11 +205,8 @@ class RunnerView:
                             # agree instead of contradicting each other.
                             try:
                                 ne = (
-                                    getattr(
-                                        self.model_config.hf_config,
-                                        "num_experts",
-                                        0,
-                                    )
+                                    getattr(hf_cfg, "num_experts", 0)
+                                    or getattr(hf_cfg, "n_routed_experts", 0)
                                     or 0
                                 )
                                 ws = self.tp_size or 1
@@ -275,15 +275,29 @@ def validate_runner(runner):
     if graphs.decode.backend not in ("full", "disabled"):
         raise ValueError("动态 CPU 专家的 decode 图捕获仅支持 full 或 disabled")
     quant = getattr(runner.model_config.hf_config, "quantization_config", None) or {}
-    if quant.get("quant_method") != "fp8" or quant.get("weight_block_size") != [
-        128,
-        128,
-    ]:
+    if not _is_supported_cpu_offload_quant(quant):
         raise ValueError(
-            "现有 CPU 后端只接收 128×128 分块 FP8 权重；"
-            "Hy4 BF16 的原始权重加载和 CPU 计算仍需单独适配"
+            "动态 CPU 专家当前仅支持 128×128 分块 FP8 或 E8M0 分块 MXFP4 专家权重；"
+            f"当前 quantization_config={quant!r} 未接入（Hy4 BF16 仍需单独适配）"
         )
     return True
+
+
+def _is_supported_cpu_offload_quant(quant: dict) -> bool:
+    """判定模型量化格式是否已接通动态双环路 CPU 专家权重加载。"""
+    method = quant.get("quant_method")
+    if method == "fp8" and quant.get("weight_block_size") == [128, 128]:
+        return True
+    # DeepSeek-V4 / V4.1：外层标记 quant_method="fp8"，专家为 32 元素 E8M0 缩放的 MXFP4。
+    if (
+        method == "fp8"
+        and quant.get("expert_dtype") == "fp4"
+        and quant.get("scale_fmt") == "ue8m0"
+    ):
+        return True
+    if method == "mxfp4":
+        return True
+    return False
 
 
 def prepare_runner(runner):
