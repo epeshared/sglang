@@ -3077,7 +3077,7 @@ class DeepseekV4AttnBackend(
             and forward_batch.forward_mode.is_extend_without_speculative()
             and (not cp_active or cp_sparse_prefill)
             and not get_platform().is_sm120
-            and not get_platform().is_sm89
+            and not getattr(get_platform(), "is_sm89", False)
             and self.forward_metadata.late_layer_tail is None
             and (
                 cp_sparse_prefill

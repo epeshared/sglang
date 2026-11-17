@@ -19,6 +19,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_platform
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.dsv4_attention import (  # noqa: E402
     DSV4_PAGE_SIZE,
@@ -207,6 +208,10 @@ class TestDSV4AttentionBackendCorrectness(CustomTestCase):
 
     def test_compress_attention_cases_sparse_prefill(self):
         # `_forward_prefill_sparse` extend path; decode never reaches it.
+        if getattr(get_platform(), "is_sm89", False) or getattr(
+            get_platform(), "is_sm120", False
+        ):
+            self.skipTest("FlashMLA sparse prefill requires SM90/SM100")
         for case in self.COMPRESS_CASES:
             if not case.forward_mode.is_extend_without_speculative():
                 continue
