@@ -593,6 +593,45 @@ def test_mhc_pre_eps_outside_sqrt_fused_norm(num_tokens, single_process):
     torch.testing.assert_close(layer_input.float(), ref, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("num_tokens", [1, 4])
+def test_dsv41_flash_mhc_pre_replay_sm89(num_tokens, single_process, monkeypatch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("需要 L20 等 SM89 GPU")
+
+    monkeypatch.setattr(mhc, "_use_deep_gemm_hc_prenorm", lambda: False)
+    inputs = _eps_outside_sqrt_inputs(num_tokens, hidden=5120)
+    residual = inputs[0]
+    original = residual.clone()
+    norm_weight = (1 + 0.1 * torch.randn(5120, device="cuda")).bfloat16()
+
+    def run():
+        return mhc_pre(
+            *inputs, rms_eps=_EPS, hc_pre_eps=_EPS, hc_sinkhorn_eps=_EPS,
+            hc_post_mult_value=_POST_MULT, sinkhorn_repeat=_SINKHORN_ITERS,
+            norm_weight=norm_weight, norm_eps=_EPS,
+        )
+
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        run()
+    torch.cuda.current_stream().wait_stream(warmup)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run()
+
+    for factor in (1, -2):
+        residual.copy_(original * factor)
+        graph.replay()
+        reference = _mhc_pre_reference(*inputs, eps_outside_sqrt=False)
+        normalized = torch.nn.functional.rms_norm(
+            reference[2].bfloat16().float(), (5120,), norm_weight.float(), _EPS
+        )
+        torch.testing.assert_close(actual[0].squeeze(-1), reference[0], atol=2e-3, rtol=2e-3)
+        torch.testing.assert_close(actual[1], reference[1], atol=2e-3, rtol=2e-3)
+        torch.testing.assert_close(actual[2].float(), normalized, atol=2e-2, rtol=2e-2)
+
+
 def _hc_head_reference(x, fn, scale, base, norm_eps, hc_eps, eps_outside_sqrt):
     flat = x.flatten(1).float()
     mean_sq = flat.square().mean(-1, keepdim=True)
