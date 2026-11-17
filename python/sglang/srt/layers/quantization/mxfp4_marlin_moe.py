@@ -19,6 +19,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _is_sm89_or_sm90() -> bool:
+    platform = get_platform()
+    return bool(platform.is_sm90 or platform.device_sm == 89)
+
+
+def _supports_mxfp4_marlin_sm() -> bool:
+    return bool(_is_sm89_or_sm90() or get_platform().is_sm120)
+
+
 def build_marlin_moe_quant_info(layer: Module) -> MarlinMoeQuantInfo:
     """Build the Marlin quant_info for an MXFP4 MoE layer.
 
@@ -81,10 +90,11 @@ class Mxfp4MarlinMoEMethod:
 
         layer._dsv4_mxfp4_backend = None  # set in process_weights_after_loading
         fp4_block_k = 32
-        # Hopper repacking pads the loaded gate/up halves and down columns to
-        # the required tile sizes. Keep their logical widths until then: early
-        # padding to 128 turns a TP8 width of 288 into 384 instead of 320.
-        if not get_platform().is_sm90:
+        # Hopper and Ada repacking pads the loaded gate/up halves and down
+        # columns to the required tile sizes. Keep their logical widths until
+        # then: early padding to 128 turns a TP8 width of 288 into 384 instead
+        # of 320.
+        if not _is_sm89_or_sm90():
             intermediate_size_per_partition = round_up(
                 intermediate_size_per_partition, 128
             )
@@ -158,8 +168,8 @@ class Mxfp4MarlinMoEMethod:
         if getattr(layer, "_mega_moe_weights_built", False):
             return
 
-        if not get_platform().is_sm90 and not get_platform().is_sm120:
-            raise RuntimeError("MXFP4 Marlin requires SM90 or SM120.")
+        if not _supports_mxfp4_marlin_sm():
+            raise RuntimeError("MXFP4 Marlin requires SM89, SM90, or SM120.")
 
         if not check_moe_marlin_supports_layer(layer, 32, allow_tile_padding=True):
             raise RuntimeError(
