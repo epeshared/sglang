@@ -391,5 +391,65 @@ class TestMxfp4WeightProtocolV3(unittest.TestCase):
             )
 
 
+class TestDaemonBackendRegisterMxfp4Layer(unittest.TestCase):
+    def test_daemon_backend_registers_mxfp4_layer_without_retaining_host_copy(self):
+        from sglang.srt.eplb.cpu_offload.engine_daemon import DaemonBackend
+
+        cfg = CpuOffloadConfig(
+            enable_cpu_offload_fast_loop=True,
+            cpu_active_ranks=[0, 4],
+            cpu_offload_num_workers_per_numa=1,
+            cpu_offload_shm_prefix="/dev/shm/unit_mxfp4",
+        )
+        backend = DaemonBackend(
+            cfg,
+            host_rank=4,
+            world_size=8,
+            num_numa_nodes=2,
+        )
+        backend._initialized = True
+        backend._slot_id = 0
+        backend._slot_handle = 99
+        captured: dict = {}
+
+        class FakeRemoteMOE:
+            def __init__(self, **kwargs):
+                captured["init"] = kwargs
+
+            def set_mxfp4_weights(self, *args, **kwargs):
+                captured["set_args"] = args
+                captured["set_kwargs"] = kwargs
+
+            def enable_kernel_path(self):
+                captured["kernel_enabled"] = True
+
+        backend._remote_moe_cls = FakeRemoteMOE
+        spec = LayerSpec(
+            layer_id=7,
+            num_experts=48,
+            num_experts_per_tok=6,
+            hidden_size=64,
+            intermediate_size=32,
+            expert_id_offset=192,
+        )
+        gu = torch.zeros((48, 64, 32), dtype=torch.int8)
+        dn = torch.zeros((48, 64, 16), dtype=torch.int8)
+        gus = torch.zeros((48, 64, 2), dtype=torch.uint8)
+        dns = torch.zeros((48, 64, 1), dtype=torch.uint8)
+
+        backend.register_mxfp4_layer(
+            spec,
+            gate_up_packed=gu,
+            down_packed=dn,
+            gate_up_scale=gus,
+            down_scale=dns,
+            swiglu_limit=10.0,
+        )
+        self.assertIn(7, backend._layers)
+        self.assertTrue(captured.get("kernel_enabled"))
+        self.assertEqual(captured["set_args"][4], 10.0)
+        self.assertNotIn(7, backend._weight_retain)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -698,7 +698,7 @@ class DaemonBackend:
         self._layers[spec.layer_id] = rm
         self._layer_specs[spec.layer_id] = spec
         # MXFP4 流式协议在应答前已由守护进程完成转换并解除映射，无需在 Python 进程常驻保留副本。
-        self._weight_retain[spec.layer_id] = LayerWeights()
+        self._weight_retain.pop(spec.layer_id, None)
         logger.debug(
             "[cpu_offload][daemon] registered mxfp4 layer=%d E=%d K=%d H=%d I=%d swiglu_limit=%s",
             spec.layer_id,
