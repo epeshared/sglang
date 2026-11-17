@@ -259,7 +259,7 @@ def _pad_last_dim(x: T, multiples_of: int = PAGE_INDEX_ALIGNED_SIZE) -> T:
 
 
 def _create_flashmla_metadata():
-    if get_platform().is_sm120 or _is_xpu:
+    if get_platform().is_sm120 or get_platform().is_sm89 or _is_xpu:
         return None
     from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
 
@@ -1344,16 +1344,22 @@ class DeepseekV4AttnBackend(
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool: DeepSeekV4TokenToKVPool = model_runner.token_to_kv_pool
         if is_cuda():
-            from sglang.kernels.ops.attention import flash_mla_interface
-
             self._swa_interleaved = (
                 self.token_to_kv_pool.get_swa_key_layout().is_interleaved
             )
-            self._flash_mla_with_kvcache = functools.partial(
-                flash_mla_interface.flash_mla_with_kvcache,
-                use_legacy=not self._swa_interleaved,
-            )
-            self._flashmla_split_kv_min_topk = flash_mla_interface.SPLIT_KV_MIN_TOPK
+            if get_platform().is_sm89:
+                self._flash_mla_with_kvcache = None
+                self._flashmla_split_kv_min_topk = 0
+            else:
+                from sglang.kernels.ops.attention import flash_mla_interface
+
+                self._flash_mla_with_kvcache = functools.partial(
+                    flash_mla_interface.flash_mla_with_kvcache,
+                    use_legacy=not self._swa_interleaved,
+                )
+                self._flashmla_split_kv_min_topk = (
+                    flash_mla_interface.SPLIT_KV_MIN_TOPK
+                )
         # The C4 state ring is addressed per SWA page, so a page holds whole windows.
         assert self.token_to_kv_pool.swa_page_size % SWA_WINDOW == 0
         self.hisparse_coordinator = model_runner.hisparse_coordinator
@@ -1644,7 +1650,11 @@ class DeepseekV4AttnBackend(
             compressed_page_size=index_page_size or self.page_size // compress_ratio,
             page_table=page_table,
             compressed_seq_lens=c_seq_lens,
-            use_topk_v2=self.dsa_topk_backend.should_use_topk_v2() and not _is_xpu,
+            use_topk_v2=(
+                self.dsa_topk_backend.should_use_topk_v2()
+                and not _is_xpu
+                and not (get_platform().is_sm89 and compress_ratio in (1, 2))
+            ),
             # The SM120 FP4 kernel schedules split_kv=128, while the generic
             # JIT metadata planner encodes split_kv=256.
             force_deep_gemm_metadata=(
@@ -3067,6 +3077,7 @@ class DeepseekV4AttnBackend(
             and forward_batch.forward_mode.is_extend_without_speculative()
             and (not cp_active or cp_sparse_prefill)
             and not get_platform().is_sm120
+            and not get_platform().is_sm89
             and self.forward_metadata.late_layer_tail is None
             and (
                 cp_sparse_prefill
@@ -4544,7 +4555,30 @@ class DeepseekV4AttnBackend(
                     extra_topk_lengths,
                 )
 
-            if get_platform().is_sm120:
+            if get_platform().is_sm89:
+                from sglang.kernels.ops.attention.flash_mla_sm120_triton import (
+                    flash_mla_sparse_decode_triton,
+                )
+
+                real_heads = layer.tp_q_head_num
+                if q.shape[-2] > real_heads:
+                    q = q[..., :real_heads, :].contiguous()
+                if attn_sink is not None and attn_sink.shape[0] > real_heads:
+                    attn_sink = attn_sink[:real_heads]
+
+                o = flash_mla_sparse_decode_triton(
+                    q=q,
+                    k_cache=swa_k_cache,
+                    indices=swa_page_indices,
+                    topk_length=swa_topk_lengths,
+                    attn_sink=attn_sink,
+                    head_dim_v=self.head_dim_v,
+                    softmax_scale=self.softmax_scale,
+                    extra_k_cache=extra_k_cache,
+                    extra_indices=extra_indices,
+                    extra_topk_length=extra_topk_lengths,
+                )[0]
+            elif get_platform().is_sm120:
                 from sglang.kernels.ops.attention.flash_mla_sm120 import (
                     SM120_DECODE_MAX_TOKENS,
                     flash_mla_with_kvcache_sm120,

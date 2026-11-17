@@ -352,6 +352,11 @@ is_sm90_supported = lru_cache(maxsize=1)(
 )
 
 
+@lru_cache(maxsize=1)
+def is_sm89_supported() -> bool:
+    return is_cuda() and torch.cuda.get_device_capability() == (8, 9)
+
+
 # RTX Blackwell. Unlike is_sm120_supported(), this excludes SM121/GB10.
 @lru_cache(maxsize=1)
 def is_sm120() -> bool:

@@ -1223,7 +1223,7 @@ class MqaAttentionBase(nn.Module):
         )
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
-        if self.attn_tp_size == 1:
+        if self.attn_tp_size == 1 or get_platform().is_sm89:
             return self.n_local_heads
 
         if get_platform().is_sm120:
