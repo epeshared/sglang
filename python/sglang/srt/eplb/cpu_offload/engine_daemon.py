@@ -36,7 +36,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from sglang.srt.eplb.cpu_offload.engine import LayerSpec, LayerWeights
 
 from sglang.srt.eplb.cpu_offload import trace as _trace
-from sglang.srt.eplb.cpu_offload.config import CpuOffloadConfig
+from sglang.srt.eplb.cpu_offload.config import CpuOffloadConfig, skip_weight_upload
 from sglang.srt.eplb.cpu_offload.metrics import CpuOffloadMetrics
 
 logger = logging.getLogger(__name__)
@@ -655,6 +655,7 @@ class DaemonBackend:
             raise RuntimeError(
                 "MXFP4 专家当前仅支持按活跃 rank 在线流式转换，不支持 CPU_OFFLOAD_DAEMON_LOADS_WEIGHTS=1"
             )
+        skip_weights = skip_weight_upload()
 
         local_numa = self._config.numa_for_rank(
             self._host_rank,
@@ -666,7 +667,9 @@ class DaemonBackend:
             world_size=self._world_size,
             num_numa_nodes=self._num_numa_nodes,
         )
-        if len(active) > 1:
+        # Weights are per rank, so one daemon may only hold one rank's experts;
+        # with no weights uploaded the daemon can serve several ranks.
+        if len(active) > 1 and not skip_weights:
             raise RuntimeError(
                 "同一 CPU 守护进程不能共享不同 rank 的局部 MXFP4 专家权重；"
                 "请确保每个 NUMA 守护进程最多绑定一个活跃 CPU rank"
@@ -684,15 +687,20 @@ class DaemonBackend:
             topk_group=spec.topk_group,
             shm_prefix=self._config.cpu_offload_shm_prefix,
         )
-        rm.set_mxfp4_weights(
-            gate_up_packed,
-            down_packed,
-            gate_up_scale,
-            down_scale,
-            swiglu_limit,
-            tp_size=1,
-            tp_rank=0,
-        )
+        if not skip_weights:
+            rm.set_mxfp4_weights(
+                gate_up_packed,
+                down_packed,
+                gate_up_scale,
+                down_scale,
+                swiglu_limit,
+                tp_size=1,
+                tp_rank=0,
+            )
+        else:
+            # An empty slot only ever submits NOOP requests, which the daemon
+            # serves without reading weights; let launch_submit's guard pass.
+            rm._weights_loaded = True
         rm.enable_kernel_path()
 
         self._layers[spec.layer_id] = rm

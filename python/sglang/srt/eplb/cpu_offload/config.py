@@ -87,6 +87,20 @@ def force_no_slot() -> bool:
     )
 
 
+def skip_weight_upload() -> bool:
+    """Timing only: keep the CPU offload path wired but never upload expert weights.
+
+    Only valid together with CPU_OFFLOAD_FORCE_NO_SLOT, where no expert is ever
+    sent to the CPU, so the daemon never reads the weights.
+    """
+    skip = _env_bool("CPU_OFFLOAD_TIMING_SKIP_WEIGHTS", False)
+    if skip and not force_no_slot():
+        raise ValueError(
+            "CPU_OFFLOAD_TIMING_SKIP_WEIGHTS requires CPU_OFFLOAD_FORCE_NO_SLOT=1"
+        )
+    return skip
+
+
 def _parse_int_list(s: Optional[str]) -> Optional[list[int]]:
     if s is None or s == "":
         return None

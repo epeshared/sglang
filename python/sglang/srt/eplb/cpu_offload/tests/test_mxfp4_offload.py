@@ -451,5 +451,66 @@ class TestDaemonBackendRegisterMxfp4Layer(unittest.TestCase):
         self.assertNotIn(7, backend._weight_retain)
 
 
+class TestTimingSkipWeights(unittest.TestCase):
+    def _backend(self, host_rank=1):
+        from sglang.srt.eplb.cpu_offload.engine_daemon import DaemonBackend
+
+        cfg = CpuOffloadConfig(
+            enable_cpu_offload_fast_loop=True,
+            cpu_active_ranks=list(range(8)),
+            cpu_offload_num_workers_per_numa=5,
+            cpu_offload_rank_to_numa_map={r: (0 if r < 5 else 1) for r in range(8)},
+            cpu_offload_shm_prefix="/dev/shm/unit_skip",
+        )
+        backend = DaemonBackend(cfg, host_rank=host_rank, world_size=8, num_numa_nodes=2)
+        backend._initialized = True
+        backend._slot_id = 1
+        backend._slot_handle = 7
+        calls = []
+
+        class FakeRemoteMOE:
+            def __init__(self, **kwargs):
+                self._weights_loaded = False
+
+            def set_mxfp4_weights(self, *args, **kwargs):
+                calls.append("set")
+
+            def enable_kernel_path(self):
+                calls.append("kernel")
+
+        backend._remote_moe_cls = FakeRemoteMOE
+        return backend, calls
+
+    def _register(self, backend):
+        spec = LayerSpec(layer_id=3, num_experts=48, num_experts_per_tok=6,
+                         hidden_size=64, intermediate_size=32, expert_id_offset=48)
+        t = torch.zeros((48, 64, 32), dtype=torch.int8)
+        backend.register_mxfp4_layer(spec, gate_up_packed=t, down_packed=t,
+                                     gate_up_scale=t, down_scale=t, swiglu_limit=10.0)
+
+    def test_skip_registers_layer_without_upload_on_shared_daemon(self):
+        backend, calls = self._backend()
+        env = {"CPU_OFFLOAD_FORCE_NO_SLOT": "1", "CPU_OFFLOAD_TIMING_SKIP_WEIGHTS": "1"}
+        with patch.dict(os.environ, env):
+            self._register(backend)
+        self.assertEqual(calls, ["kernel"])
+        self.assertTrue(backend._layers[3]._weights_loaded)
+
+    def test_shared_daemon_still_rejected_when_uploading(self):
+        backend, calls = self._backend()
+        with patch.dict(os.environ, {"CPU_OFFLOAD_TIMING_SKIP_WEIGHTS": ""}):
+            with self.assertRaisesRegex(RuntimeError, "不能共享"):
+                self._register(backend)
+        self.assertEqual(calls, [])
+
+    def test_skip_requires_no_slot(self):
+        from sglang.srt.eplb.cpu_offload.config import skip_weight_upload
+
+        env = {"CPU_OFFLOAD_FORCE_NO_SLOT": "", "CPU_OFFLOAD_TIMING_SKIP_WEIGHTS": "1"}
+        with patch.dict(os.environ, env):
+            with self.assertRaisesRegex(ValueError, "FORCE_NO_SLOT"):
+                skip_weight_upload()
+
+
 if __name__ == "__main__":
     unittest.main()
