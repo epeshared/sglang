@@ -212,6 +212,19 @@ class GraphReplayTests(unittest.TestCase):
         remote.answer(error_code=0, rows=[0.0, 0.0])
         self._check_replays(ctx, remote, layer, layer.capture())
 
+    def test_high_priority_side_stream_replay(self):
+        with patch.object(cgo, "_SIDE_STREAM_HIGH_PRIORITY", True):
+            ctx, remote = _make_ctx()
+        self.assertEqual(ctx._offload_stream.priority, torch.cuda.Stream.priority_range()[1])
+        self.assertLess(ctx._offload_stream.priority, 0)
+        layer = _Layer(ctx)
+        remote.answer(error_code=0, rows=[0.0, 0.0])
+        self._check_replays(ctx, remote, layer, layer.capture())
+
+    def test_default_side_stream_priority(self):
+        ctx, _ = _make_ctx()
+        self.assertEqual(ctx._offload_stream.priority, 0)
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and moe_cpu_engine")
 class CaptureFailureTests(unittest.TestCase):

@@ -120,6 +120,11 @@ _FUSED_PREPARE = _env_bool("CPU_OFFLOAD_FUSED_PREPARE", True)
 # Read once at import; only takes effect for graphs captured afterwards.
 _DROP_CPU_CONTRIB = _env_bool("CPU_OFFLOAD_DROP_CPU_CONTRIB", False)
 
+# Give the offload side stream the highest stream priority, so its fence and submit
+# kernels are scheduled ahead of the main stream's expert GEMMs when SMs free up.
+# Read once at import; only takes effect for streams created afterwards.
+_SIDE_STREAM_HIGH_PRIORITY = _env_bool("CPU_OFFLOAD_SIDE_STREAM_HIGH_PRIORITY", False)
+
 
 class CudaGraphOffloadContext:
     """Per-rank context for CUDA-graph-compatible CPU offload.
@@ -413,7 +418,14 @@ class CudaGraphOffloadContext:
             # Side stream used to overlap D2H/H2D + the CPU-wait poll with
             # this layer's local GPU expert compute on the main stream (see
             # the field's declaration in __init__ for the full rationale).
-            self._offload_stream = torch.cuda.Stream()
+            priority = (
+                torch.cuda.Stream.priority_range()[1] if _SIDE_STREAM_HIGH_PRIORITY else 0
+            )
+            self._offload_stream = torch.cuda.Stream(priority=priority)
+            logger.info(
+                "[cuda_graph_offload] side stream priority=%d",
+                self._offload_stream.priority,
+            )
 
             # 合并准备段：开关开、绑定在才启用，否则照原路径走。
             binding = "not checked"
