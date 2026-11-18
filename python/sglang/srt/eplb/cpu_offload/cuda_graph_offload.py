@@ -525,6 +525,10 @@ class CudaGraphOffloadContext:
             self._cpu_slot_bufs[layer_id] = torch.tensor(
                 [0x7FFF], dtype=torch.int32, device="cuda"
             )
+        from sglang.srt.eplb.cpu_offload import layer_hooks
+
+        if layer_hooks.DIAG_LAYER_ERR:
+            layer_hooks.diag_prepare(layer_id)
         if layer_id not in self._expert_count_accs:
             # Sized to 512 — safely larger than any realistic expert count.
             self._expert_count_accs[layer_id] = torch.zeros(

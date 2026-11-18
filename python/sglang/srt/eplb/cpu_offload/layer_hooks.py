@@ -98,11 +98,8 @@ def record_layer_err(*, layer_id, topk_ids, mixed, masked, full):
     slot = get_cuda_graph_offload_ctx()._cpu_slot_bufs[layer_id]
     acc = _diag_acc.get(layer_id)
     if acc is None:
-        # empty, not zeros: a zero fill recorded at capture would reset it on every replay;
-        # diag_reset() zeroes it outside the graph.
-        acc = _diag_acc[layer_id] = torch.empty(
-            len(DIAG_FIELDS), dtype=torch.float64, device=full.device
-        )
+        # Allocating here would land in the graph's private pool, which other graphs reuse.
+        raise RuntimeError(f"diag accumulator for layer {layer_id} not prepared before capture")
     hit = (topk_ids == slot.to(topk_ids.dtype)).any(dim=-1)
     w = hit.to(torch.float64).unsqueeze(-1)
     f = full.double()
@@ -119,6 +116,12 @@ def record_layer_err(*, layer_id, topk_ids, mixed, masked, full):
     acc[:4].add_(sums)
     row_rel = d_mix.norm(dim=-1) / f.norm(dim=-1).clamp_min(1e-30) * w.squeeze(-1)
     acc[4:5].copy_(torch.maximum(acc[4:5], row_rel.max().reshape(1)))
+
+
+def diag_prepare(layer_id: int) -> None:
+    """Allocate the layer's accumulator; must run outside graph capture."""
+    if layer_id not in _diag_acc:
+        _diag_acc[layer_id] = torch.zeros(len(DIAG_FIELDS), dtype=torch.float64, device="cuda")
 
 
 def diag_readout() -> dict[int, list[float]]:

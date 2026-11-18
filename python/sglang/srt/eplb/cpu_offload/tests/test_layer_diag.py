@@ -37,6 +37,13 @@ class TestLayerDiagGraph(unittest.TestCase):
         with patch(
             "sglang.srt.eplb.cpu_offload.cuda_graph_offload.get_cuda_graph_offload_ctx",
             return_value=_Ctx(slot),
+        ), self.assertRaises(RuntimeError):
+            layer_hooks.record_layer_err(layer_id=3, topk_ids=topk, mixed=mixed, masked=masked, full=full)
+        layer_hooks.diag_prepare(3)
+        before = layer_hooks._diag_acc[3].data_ptr()
+        with patch(
+            "sglang.srt.eplb.cpu_offload.cuda_graph_offload.get_cuda_graph_offload_ctx",
+            return_value=_Ctx(slot),
         ):
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
@@ -44,6 +51,7 @@ class TestLayerDiagGraph(unittest.TestCase):
             with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
                 layer_hooks.record_layer_err(layer_id=3, topk_ids=topk, mixed=mixed, masked=masked, full=full)
             torch.cuda.current_stream().wait_stream(stream)
+        self.assertEqual(layer_hooks._diag_acc[3].data_ptr(), before)
 
         layer_hooks.diag_reset()
         graph.replay()
