@@ -134,6 +134,17 @@ def _trace_basis(
 LoadSnapshotFn = Callable[[], dict]
 
 
+def pick_hottest_local_expert(sorted_experts, counts, local_set) -> int:
+    # One CPU slot per (rank, layer): always the hottest owned expert, -1 if none.
+    for eid in sorted_experts:
+        if eid not in local_set:
+            continue
+        if counts[eid].item() <= 0:
+            return -1  # sorted by traffic, so the rest are zero too
+        return int(eid)
+    return -1
+
+
 @dataclass
 class _RankPlan:
     rank_id: int
@@ -816,20 +827,12 @@ class FastLoopScheduler:
                 top_m = max(1, cfg.cpu_offload_top_m)
 
                 if counts is not None and sorted_experts is not None:
-                    # Recorder path: iterate this layer's experts sorted by
-                    # traffic, pick the hottest one this rank actually owns.
-                    chosen = -1
-                    found = 0
-                    for eid in sorted_experts:
-                        if eid not in local_set:
-                            continue
-                        if counts[eid].item() <= 0:
-                            break  # remaining experts have zero traffic
-                        chosen = int(eid)
-                        found += 1
-                        if found >= top_m:
-                            break
-                    assignments[state.rank_id] = chosen
+                    # Recorder path: pick the hottest expert this rank
+                    # actually owns. The CUDA-graph path has one CPU slot
+                    # per (rank, layer), so top_m does not widen the choice.
+                    assignments[state.rank_id] = pick_hottest_local_expert(
+                        sorted_experts, counts, local_set
+                    )
                 else:
                     # Legacy fallback path.
                     candidate_counts = rank_tokens.get(state.rank_id, {})
