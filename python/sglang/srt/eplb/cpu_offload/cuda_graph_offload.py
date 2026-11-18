@@ -31,6 +31,7 @@ Pipeline per MoE layer (all on one CUDA stream, no host sync):
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import threading
@@ -52,6 +53,39 @@ _MAX_TOPK = 8
 
 # Wire opcodes matching cpu_offload::SlotOpcode.
 _OP_FORWARD_EXPERTS = 2
+
+
+def _accepts_trace_events(method) -> bool:
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    return "trace_events" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _check_hit_capacity(max_tokens: int, max_hits: int) -> None:
+    # One cpu_slot per layer gives at most one hit per row, so rows can be
+    # dropped only when max_hits < max_tokens; refuse that unless opted in.
+    if max_hits < max_tokens and not _env_bool("CPU_OFFLOAD_ALLOW_HIT_DROP", False):
+        raise ValueError(
+            f"CPU offload max_hits={max_hits} < max_tokens={max_tokens}: "
+            "hit rows past max_hits would silently skip the CPU expert. "
+            "Set --cpu-offload-max-hits >= max_tokens, or "
+            "CPU_OFFLOAD_ALLOW_HIT_DROP=1 to accept the drops."
+        )
+
+
+def _remote_trace_kwargs(method, step_cpu_events, phase_events: dict) -> dict:
+    # moe-cpu-engine builds without per-phase trace hooks reject the kwarg;
+    # record the gap in the trace instead of failing the launch.
+    if step_cpu_events is None:
+        return {}
+    if _accepts_trace_events(method):
+        return {"trace_events": phase_events}
+    step_cpu_events.unsupported_reasons.append("remote_moe_trace_events_unsupported")
+    return {}
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -1090,10 +1124,12 @@ class CudaGraphOffloadContext:
                     if self._gpu_quant
                     else 0,
                     input_is_int8=self._gpu_quant,
-                    **(
-                        {"trace_events": step_cpu_events.submit_events()}
+                    **_remote_trace_kwargs(
+                        rm.launch_submit,
+                        step_cpu_events,
+                        step_cpu_events.submit_events()
                         if step_cpu_events is not None
-                        else {}
+                        else {},
                     ),
                 )
             except Exception as exc:
@@ -1102,16 +1138,9 @@ class CudaGraphOffloadContext:
                     _trace.reason(
                         "gctx.begin.reject", "launch_submit raised (see sec.5)"
                     )
-                import traceback
-
-                print(
-                    f"[cuda_graph_offload] launch_submit FAILED layer=%d: %s\n%s",
-                    layer_id,
-                    exc,
-                    traceback.format_exc(),
-                    flush=True,
-                )
-                return None
+                raise RuntimeError(
+                    f"CPU graph offload launch_submit failed: layer={layer_id}"
+                ) from exc
 
             # Fire-and-forget: warm the NEXT layer's currently-assigned CPU
             # expert into cache while this layer's FORWARD_EXPERTS request
@@ -1188,23 +1217,21 @@ class CudaGraphOffloadContext:
                 output_ptr=int(self._compact_output_buf.data_ptr()),
                 ntokens=self.max_hits,
                 max_spins=self.max_spins,
-                **(
-                    {"trace_events": step_cpu_events.wait_events()}
+                **_remote_trace_kwargs(
+                    rm.launch_wait_and_copyout,
+                    step_cpu_events,
+                    step_cpu_events.wait_events()
                     if step_cpu_events is not None
-                    else {}
+                    else {},
                 ),
             )
         except Exception as exc:
             if _MOE_TRACE:
                 _trace.exc("cuda_graph_offload.commit_offload/wait_and_copyout", exc)
-            import traceback
-
-            print(
-                f"[cuda_graph_offload] launch_wait_and_copyout FAILED "
-                f"layer={layer_id}: {exc}\n{traceback.format_exc()}",
-                flush=True,
-            )
-            return final_hidden_states
+            # Returning here would capture a graph that never adds the CPU rows.
+            raise RuntimeError(
+                f"CPU graph offload launch_wait_and_copyout failed: layer={layer_id}"
+            ) from exc
 
         # Accumulate wait-kernel status into persistent counters.
         # status_dev is written by wait_from_dev_kernel: 0=OK, else=TIMEOUT.
@@ -1225,8 +1252,11 @@ class CudaGraphOffloadContext:
                     int(self._combine_ok_counter.data_ptr()),
                     int(self._combine_fail_counter.data_ptr()),
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            # Without this kernel, timeouts and daemon errors are never counted.
+            raise RuntimeError(
+                f"CPU graph offload wait-status accumulation failed: layer={layer_id}"
+            ) from exc
 
         # ---- JOIN back onto the main stream ----
         # The combine step below writes into final_hidden_states, which the
@@ -1342,7 +1372,10 @@ class CudaGraphOffloadContext:
         except Exception as _se:
             if _MOE_TRACE:
                 _trace.exc("cuda_graph_offload.commit_offload/scatter_compact", _se)
-            logger.warning("[cuda_graph_offload] scatter_compact failed: %s", _se)
+            # Falling through would add a stale _cpu_output_buf.
+            raise RuntimeError(
+                f"CPU graph offload scatter_compact failed: layer={layer_id}"
+            ) from _se
 
         # Add CPU contribution into final_hidden_states.
         # Apply the token mask first: zero rows where the token did NOT route
@@ -1388,6 +1421,7 @@ def init_cuda_graph_offload(
         ctx = CudaGraphOffloadContext(
             hidden_size, topk, max_tokens, max_spins, max_hits=max_hits
         )
+        _check_hit_capacity(max_tokens=ctx.max_tokens, max_hits=ctx.max_hits)
         if not ctx.initialize():
             return None
         _ctx = ctx
