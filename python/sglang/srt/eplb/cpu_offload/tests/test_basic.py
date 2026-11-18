@@ -283,6 +283,42 @@ class TestFastLoop(unittest.TestCase):
         self.assertEqual(metrics.cpu_offload_demoted_slots_count, 1)
 
 
+    def test_reset_selection_state_replays_decisions(self) -> None:
+        """After a reset, the same traffic yields the same decisions at the same ticks."""
+        cfg = CpuOffloadConfig(
+            enable_cpu_offload_fast_loop=True,
+            cpu_active_ranks=[0],
+            cpu_offload_slot_update_interval_ms=1,
+            cpu_offload_slot_update_every_n_forwards=2,
+        )
+        reg = CpuShadowRegistry(cfg, world_size=1, num_numa_nodes=1, local_rank=0)
+        traffic = [{0: {(0, 10): 9, (0, 11): 1}}, {0: {(0, 10): 1, (0, 11): 9}}]
+        calls = {"n": 0}
+
+        def snapshot():
+            calls["n"] += 1
+            return traffic[(calls["n"] - 1) % 2]
+
+        loop = FastLoopScheduler(
+            cfg,
+            reg,
+            CpuOffloadMetrics(),
+            load_snapshot_fn=snapshot,
+            local_expert_set_fn=lambda rid, lid: {10, 11},
+        )
+
+        def run(n_ticks):
+            calls["n"] = 0
+            return [(loop.tick(), reg.get(0).get_slot(0)) for _ in range(n_ticks)]
+
+        first = run(5)
+        self.assertEqual([t for t, (ran, _) in enumerate(first) if ran], [1, 3])
+        self.assertEqual([s for _, s in first], [-1, 10, 10, 11, 11])
+        loop.reset_selection_state()
+        self.assertEqual(reg.get(0).get_slot(0), -1)
+        self.assertEqual(run(5), first)
+
+
 class TestRuntimeSingleton(unittest.TestCase):
     def setUp(self) -> None:
         from sglang.srt.eplb.cpu_offload import reset_cpu_offload_runtime_for_tests

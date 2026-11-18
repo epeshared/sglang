@@ -115,6 +115,11 @@ _STEP_TRACE_ENABLED = _env_bool("SGLANG_MOE_STEP_TRACE", False)
 # 这一次，initialize() 打一行取值。
 _FUSED_PREPARE = _env_bool("CPU_OFFLOAD_FUSED_PREPARE", True)
 
+# Reverse control for correctness gates: the CPU still computes and is waited
+# on, but commit_offload skips adding its rows, as if the contribution were lost.
+# Read once at import; only takes effect for graphs captured afterwards.
+_DROP_CPU_CONTRIB = _env_bool("CPU_OFFLOAD_DROP_CPU_CONTRIB", False)
+
 
 class CudaGraphOffloadContext:
     """Per-rank context for CUDA-graph-compatible CPU offload.
@@ -436,6 +441,12 @@ class CudaGraphOffloadContext:
                 ),
                 flush=True,
             )
+            if _DROP_CPU_CONTRIB:
+                print(
+                    "[cuda_graph_offload] drop_cpu_contrib=ON: CPU rows are "
+                    "computed but never added (reverse control)",
+                    flush=True,
+                )
 
             self._initialized = True
             if _MOE_TRACE:
@@ -1311,6 +1322,11 @@ class CudaGraphOffloadContext:
             record_visible_wait_end(step_cpu_events)
             if self._status_buf is not None:
                 record_wait_status(step_cpu_events, self._status_buf)
+
+        if _DROP_CPU_CONTRIB:
+            if _MOE_TRACE:
+                _trace.hit("gctx.commit.dropped")
+            return final_hidden_states
 
         # Combine path A (preferred): scatter-ADD the compact daemon output
         # directly into final_hidden_states at the max_hits hit rows in one

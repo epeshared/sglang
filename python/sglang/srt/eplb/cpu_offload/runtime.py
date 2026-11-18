@@ -88,6 +88,10 @@ class CpuOffloadRuntime:
         """Convenience accessor; safe to call from any thread."""
         return self.fast_loop.tick()
 
+    def reset_fast_loop_selection(self) -> None:
+        """Rewind slot selection to its launch state; call on every rank at once."""
+        self.fast_loop.reset_selection_state()
+
     def is_active_locally(self) -> bool:
         """True iff CPU offload is enabled AND this rank participates."""
         return self.config.rank_is_active(self.local_rank)

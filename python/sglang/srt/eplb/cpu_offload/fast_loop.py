@@ -973,6 +973,42 @@ class FastLoopScheduler:
 
     # ------------------------------------------------------------------
 
+    def reset_selection_state(self) -> None:
+        """Return slot selection to its launch state.
+
+        Replaying the same requests after this repeats every decision: the
+        next tick re-runs the bootstrap, and the counter phase, the drained
+        traffic and the slots all start over. Traffic seen before the reset
+        is excluded by re-snapshotting the cumulative device counters.
+        Every rank must call this at the same step, since the cross-rank
+        sync is gated by the tick counter it rewinds.
+        """
+        gctx = None
+        try:
+            from sglang.srt.eplb.cpu_offload.cuda_graph_offload import (
+                get_cuda_graph_offload_ctx,
+            )
+
+            gctx = get_cuda_graph_offload_ctx()
+        except Exception:
+            gctx = None
+        with self._lock:
+            self._tick_count = 0
+            self._last_select_tick = 0
+            self._init_slot_pending = True
+            self._global_count_accum.clear()
+            self._slow_count.clear()
+            self._expert_count_snap.clear()
+            for state in self._registry.all_ranks():
+                state.clear_slot()
+            if gctx is not None and gctx.initialized:
+                for layer_id in gctx.registered_layer_ids():
+                    acc = gctx.get_layer_expert_counts(layer_id)
+                    if acc is not None:
+                        self._expert_count_snap[layer_id] = acc.cpu()
+                    gctx.update_slot(layer_id, -1)
+            self._registry.bump_plan_epoch()
+
     def _safe_local_set(self, rank_id: int, layer_id: int) -> set[int]:
         try:
             return self._local_expert_set_fn(rank_id, layer_id) or set()
