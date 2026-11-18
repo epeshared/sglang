@@ -39,7 +39,8 @@ def drop_hottest_local_expert(
     buckets = torch.where(owned, local, num_local).flatten()
     counts = torch.zeros(num_local + 1, dtype=torch.int32, device=topk_ids.device)
     counts.scatter_add_(0, buckets, torch.ones_like(buckets, dtype=torch.int32))
-    hot = counts[:num_local].argmax()
-    active = (counts[hot] > 0) & drop
+    # max(dim=0) returns value and index together; indexing by a device scalar would sync.
+    top, hot = counts[:num_local].max(dim=0)
+    active = (top > 0) & drop
     target = torch.where(active, hot + local_lo, _NO_MATCH).to(topk_ids.dtype)
     return topk_ids.masked_fill(topk_ids == target, -1)
