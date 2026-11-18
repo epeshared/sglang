@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+import os
+
+import torch
+
 from sglang.srt.eplb.cpu_offload import get_cpu_offload_runtime, step_trace, trace
 
 MOE_TRACE = trace.ENABLED
 STEP_TRACE = step_trace.ENABLED
+# Diagnostic: also run the unmasked GPU MoE on the same input and accumulate,
+# per layer, how far the mixed (GPU + CPU) and masked outputs are from it.
+DIAG_LAYER_ERR = os.environ.get("CPU_OFFLOAD_DIAG_LAYER_ERR", "0") == "1"
+# Per layer, float64 on device:
+# [sum sq(mixed - full), sum sq(masked - full), sum sq(full), hit rows, max row rel(mixed)],
+# all over rows routed to the CPU slot.
+DIAG_FIELDS = ("mixed_sq", "masked_sq", "full_sq", "hit_rows", "max_row_rel")
+_diag_acc: dict[int, torch.Tensor] = {}
 _facts_seen = set()
 
 
@@ -75,3 +87,44 @@ def combine_cpu(context, output):
 def end_layer(step):
     if STEP_TRACE:
         step_trace.mark_layer_done(step)
+
+
+def record_layer_err(*, layer_id, topk_ids, mixed, masked, full):
+    """Graph-capturable: the slot is read from its device buffer on every replay."""
+    from sglang.srt.eplb.cpu_offload.cuda_graph_offload import (
+        get_cuda_graph_offload_ctx,
+    )
+
+    slot = get_cuda_graph_offload_ctx()._cpu_slot_bufs[layer_id]
+    acc = _diag_acc.get(layer_id)
+    if acc is None:
+        # empty, not zeros: a zero fill recorded at capture would reset it on every replay;
+        # diag_reset() zeroes it outside the graph.
+        acc = _diag_acc[layer_id] = torch.empty(
+            len(DIAG_FIELDS), dtype=torch.float64, device=full.device
+        )
+    hit = (topk_ids == slot.to(topk_ids.dtype)).any(dim=-1)
+    w = hit.to(torch.float64).unsqueeze(-1)
+    f = full.double()
+    d_mix = mixed.double() - f
+    d_mask = masked.double() - f
+    sums = torch.stack(
+        [
+            (d_mix * w).pow(2).sum(),
+            (d_mask * w).pow(2).sum(),
+            (f * w).pow(2).sum(),
+            hit.to(torch.float64).sum(),
+        ]
+    )
+    acc[:4].add_(sums)
+    row_rel = d_mix.norm(dim=-1) / f.norm(dim=-1).clamp_min(1e-30) * w.squeeze(-1)
+    acc[4:5].copy_(torch.maximum(acc[4:5], row_rel.max().reshape(1)))
+
+
+def diag_readout() -> dict[int, list[float]]:
+    return {l: acc.cpu().tolist() for l, acc in sorted(_diag_acc.items())}
+
+
+def diag_reset() -> None:
+    for acc in _diag_acc.values():
+        acc.zero_()

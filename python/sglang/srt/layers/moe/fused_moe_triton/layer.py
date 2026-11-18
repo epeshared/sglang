@@ -1786,6 +1786,7 @@ class FusedMoE(torch.nn.Module):
         origin_hidden_states_dim = hidden_states.shape[-1]
         assert self.quant_method is not None
 
+        full_topk_output = topk_output
         cpu_context = step_layer = None
         if self._cpu_offload_observe:
             from sglang.srt.eplb.cpu_offload import layer_hooks
@@ -1829,9 +1830,29 @@ class FusedMoE(torch.nn.Module):
             ].contiguous()
 
         if self._cpu_offload_observe:
+            diag = None
+            if cpu_context is not None and layer_hooks.DIAG_LAYER_ERR:
+                # Unmasked GPU-only reference on the same input; diagnostic only.
+                diag = (
+                    final_hidden_states.clone(),
+                    self._local_moe_output(
+                        hidden_states,
+                        full_topk_output,
+                        pre_quant_input,
+                        origin_hidden_states_dim,
+                    ),
+                )
             final_hidden_states = layer_hooks.combine_cpu(
                 cpu_context, final_hidden_states
             )
+            if diag is not None:
+                layer_hooks.record_layer_err(
+                    layer_id=self.layer_id,
+                    topk_ids=full_topk_output.topk_ids,
+                    mixed=final_hidden_states,
+                    masked=diag[0],
+                    full=diag[1],
+                )
 
         if self.reduce_results and (self.moe_tp_size > 1 or self.moe_ep_size > 1):
             final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
@@ -1840,6 +1861,17 @@ class FusedMoE(torch.nn.Module):
             layer_hooks.end_layer(step_layer)
 
         return final_hidden_states
+
+    def _local_moe_output(self, hidden_states, topk_output, pre_quant_input, dim):
+        dispatch_output = self._dispatch_with_pre_quant(
+            hidden_states, topk_output, pre_quant_input
+        )
+        combine_input = self.run_moe_core(dispatch_output=dispatch_output)
+        with use_symmetric_memory(
+            get_parallel().tp_group, disabled=not is_allocation_symmetric()
+        ):
+            out = self.dispatcher.combine(combine_input=combine_input)
+            return out[..., :dim].contiguous()
 
     def _apply_timing_hot_mask(self, topk_output: TopKOutput) -> TopKOutput:
         from sglang.srt.eplb.cpu_offload.timing_mask import drop_hottest_local_expert
