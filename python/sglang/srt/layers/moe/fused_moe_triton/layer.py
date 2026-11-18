@@ -485,6 +485,10 @@ class FusedMoE(torch.nn.Module):
         self._num_local_routed = self._num_global_routed // storage_ep_size
         self.num_local_experts = self._num_local_routed + num_fused_shared_experts
         self._has_fused_shared = num_fused_shared_experts > 0
+        from sglang.srt.eplb.cpu_offload.timing_mask import TIMING_HOT_MASK_MODE
+
+        # Timing-only bound for CPU offload; "off" unless the env var is set.
+        self._timing_hot_mask_mode = TIMING_HOT_MASK_MODE
         # Set by the quant method when it repacks experts for MegaMoE.
         self._mega_moe_weights_built = False
         self._mega_moe_nvfp4 = False
@@ -1790,6 +1794,9 @@ class FusedMoE(torch.nn.Module):
                 self, hidden_states, topk_output
             )
 
+        if self._timing_hot_mask_mode != "off":
+            topk_output = self._apply_timing_hot_mask(topk_output)
+
         if self._dwdp_bound:
             dwdp_mgr = get_global_dwdp_manager()
             dwdp_mgr.wait_prefetch(self.layer_id)
@@ -1833,6 +1840,19 @@ class FusedMoE(torch.nn.Module):
             layer_hooks.end_layer(step_layer)
 
         return final_hidden_states
+
+    def _apply_timing_hot_mask(self, topk_output: TopKOutput) -> TopKOutput:
+        from sglang.srt.eplb.cpu_offload.timing_mask import drop_hottest_local_expert
+
+        if self._dwdp_bound:
+            raise RuntimeError("CPU_OFFLOAD_TIMING_HOT_MASK assumes a sharded EP view")
+        topk_ids = drop_hottest_local_expert(
+            topk_output.topk_ids,
+            local_lo=self._expert_storage_rank * self._num_local_routed,
+            num_local=self._num_local_routed,
+            drop=self._timing_hot_mask_mode == "mask",
+        )
+        return topk_output._replace(topk_ids=topk_ids)
 
     def _dispatch_with_pre_quant(
         self,
