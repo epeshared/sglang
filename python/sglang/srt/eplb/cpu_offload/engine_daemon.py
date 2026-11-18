@@ -22,6 +22,8 @@ legacy in-process ``numa_initialize`` path stays in ``engine.py`` behind
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import logging
 import os
 import subprocess
@@ -79,6 +81,32 @@ def _import_engine_module():
     import moe_cpu_engine  # type: ignore
 
     return moe_cpu_engine
+
+
+@contextlib.contextmanager
+def _file_lock(path: str):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _daemon_ready(ready_file: str) -> bool:
+    """True if the ready file names a live daemon; a dead pid means a stale file."""
+    try:
+        with open(ready_file) as f:
+            pid = int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 class DaemonBackend:
@@ -184,7 +212,11 @@ class DaemonBackend:
             # less than the number of active ranks. We use the configured
             # assignment strategy. If no worker is available for this rank
             # (returns None), the rank will skip CPU offload.
-            num_workers = cfg.cpu_offload_num_workers_per_numa
+            num_workers = cfg.resolve_num_workers_per_numa(
+                world_size=self._world_size,
+                num_numa_nodes=self._num_numa_nodes,
+                num_workers_per_numa=cfg.cpu_offload_num_workers_per_numa,
+            )
             assigned_slot = cfg.compute_worker_slot(
                 self._host_rank,
                 world_size=self._world_size,
@@ -456,11 +488,13 @@ class DaemonBackend:
             # User opted into attach-only; assume the operator started
             # cpu_expertd separately. We'll just block in attach.
             return
-        with DaemonBackend._launch_lock:
+        # Every rank runs this at once and the launcher deletes existing ready
+        # files, so serialize across processes, not just threads.
+        with DaemonBackend._launch_lock, _file_lock(f"{shm_prefix}.launch.lock"):
             if DaemonBackend._launched_prefixes.get(shm_prefix):
                 return
             ready_file = f"{shm_prefix}.socket{self._socket_id}.ready"
-            if os.path.exists(ready_file):
+            if _daemon_ready(ready_file):
                 # Someone else already launched it.
                 DaemonBackend._launched_prefixes[shm_prefix] = True
                 return
@@ -474,11 +508,16 @@ class DaemonBackend:
             num_sockets = max(1, self._num_numa_nodes)
             env = dict(os.environ)
             env.setdefault("CPU_OFFLOAD_SHM_PREFIX", shm_prefix)
-            if cfg.cpu_offload_num_workers_per_numa >= 0:
-                env.setdefault(
-                    "CPU_OFFLOAD_NUM_WORKERS_PER_NUMA",
-                    str(cfg.cpu_offload_num_workers_per_numa),
-                )
+            env.setdefault(
+                "CPU_OFFLOAD_NUM_WORKERS_PER_NUMA",
+                str(
+                    cfg.resolve_num_workers_per_numa(
+                        world_size=self._world_size,
+                        num_numa_nodes=self._num_numa_nodes,
+                        num_workers_per_numa=cfg.cpu_offload_num_workers_per_numa,
+                    )
+                ),
+            )
             env.setdefault(
                 "CPU_OFFLOAD_RESERVED_CORES_PER_NUMA",
                 str(cfg.cpu_offload_reserved_cores_per_numa),

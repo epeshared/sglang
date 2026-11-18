@@ -400,6 +400,28 @@ class CpuOffloadConfig:
                     f"workers per NUMA. Active ranks on this NUMA: {active_ranks}"
                 )
 
+    def resolve_num_workers_per_numa(
+        self, *, world_size: int, num_numa_nodes: int, num_workers_per_numa: int
+    ) -> int:
+        """Turn -1 (auto) into the most active ranks on any NUMA.
+
+        The launcher starts the same number of workers on every NUMA, so auto
+        must be one count that covers the busiest NUMA.
+        """
+        if num_workers_per_numa >= 0:
+            return num_workers_per_numa
+        return max(
+            (
+                len(
+                    self.active_ranks_on_numa(
+                        n, world_size=world_size, num_numa_nodes=num_numa_nodes
+                    )
+                )
+                for n in range(num_numa_nodes)
+            ),
+            default=0,
+        )
+
     def compute_worker_slot(
         self,
         rank_id: int,
@@ -450,6 +472,11 @@ class CpuOffloadConfig:
         except ValueError:
             rank_position = 0
 
+        num_workers_per_numa = self.resolve_num_workers_per_numa(
+            world_size=world_size,
+            num_numa_nodes=num_numa_nodes,
+            num_workers_per_numa=num_workers_per_numa,
+        )
         # Direct mapping: if position >= workers, no worker available
         if rank_position >= num_workers_per_numa:
             return None
