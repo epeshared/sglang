@@ -77,14 +77,26 @@ def _check_hit_capacity(max_tokens: int, max_hits: int) -> None:
         )
 
 
-def _remote_trace_kwargs(method, step_cpu_events, phase_events: dict) -> dict:
+_warned_trace_methods: set[str] = set()
+
+
+def remote_trace_kwargs(
+    method, phase_events: Optional[dict], step_cpu_events=None
+) -> dict:
     # moe-cpu-engine builds without per-phase trace hooks reject the kwarg;
-    # record the gap in the trace instead of failing the launch.
-    if step_cpu_events is None:
+    # record the gap instead of failing the launch.
+    if phase_events is None:
         return {}
     if _accepts_trace_events(method):
         return {"trace_events": phase_events}
-    step_cpu_events.unsupported_reasons.append("remote_moe_trace_events_unsupported")
+    if step_cpu_events is not None:
+        step_cpu_events.unsupported_reasons.append(
+            "remote_moe_trace_events_unsupported"
+        )
+    name = getattr(method, "__qualname__", repr(method))
+    if name not in _warned_trace_methods:
+        _warned_trace_methods.add(name)
+        logger.warning("%s takes no trace_events; per-phase CPU trace is off", name)
     return {}
 
 
@@ -1020,6 +1032,7 @@ class CudaGraphOffloadContext:
         # cpu_eng_stream fork/join pattern in ep_moe/layer.py.
         off_stream = self._offload_stream
         use_side_stream = off_stream is not None
+        main_stream = torch.cuda.current_stream()
         if use_side_stream:
             off_stream.wait_stream(torch.cuda.current_stream())
             off_stream_ptr = int(off_stream.cuda_stream)
@@ -1098,6 +1111,7 @@ class CudaGraphOffloadContext:
             except Exception as _ce:
                 if _MOE_TRACE:
                     _trace.exc("cuda_graph_offload.begin_offload/compaction", _ce)
+                self._join_side_stream(main_stream, use_side_stream)
                 raise RuntimeError(
                     f"CPU 图 offload 压紧输入失败：layer={layer_id}"
                 ) from _ce
@@ -1124,12 +1138,12 @@ class CudaGraphOffloadContext:
                     if self._gpu_quant
                     else 0,
                     input_is_int8=self._gpu_quant,
-                    **_remote_trace_kwargs(
+                    **remote_trace_kwargs(
                         rm.launch_submit,
-                        step_cpu_events,
                         step_cpu_events.submit_events()
                         if step_cpu_events is not None
-                        else {},
+                        else None,
+                        step_cpu_events,
                     ),
                 )
             except Exception as exc:
@@ -1138,6 +1152,7 @@ class CudaGraphOffloadContext:
                     _trace.reason(
                         "gctx.begin.reject", "launch_submit raised (see sec.5)"
                     )
+                self._join_side_stream(main_stream, use_side_stream)
                 raise RuntimeError(
                     f"CPU graph offload launch_submit failed: layer={layer_id}"
                 ) from exc
@@ -1176,6 +1191,12 @@ class CudaGraphOffloadContext:
             "num_tokens": num_tokens,
             "step_trace_cpu_events": step_cpu_events,
         }
+
+    def _join_side_stream(self, main_stream, use_side_stream: bool) -> None:
+        # Join before raising: an unjoined side stream makes capture_end fail
+        # with cudaErrorStreamCaptureUnjoined, which hides the real error.
+        if use_side_stream:
+            main_stream.wait_stream(self._offload_stream)
 
     def commit_offload(
         self,
@@ -1217,18 +1238,19 @@ class CudaGraphOffloadContext:
                 output_ptr=int(self._compact_output_buf.data_ptr()),
                 ntokens=self.max_hits,
                 max_spins=self.max_spins,
-                **_remote_trace_kwargs(
+                **remote_trace_kwargs(
                     rm.launch_wait_and_copyout,
-                    step_cpu_events,
                     step_cpu_events.wait_events()
                     if step_cpu_events is not None
-                    else {},
+                    else None,
+                    step_cpu_events,
                 ),
             )
         except Exception as exc:
             if _MOE_TRACE:
                 _trace.exc("cuda_graph_offload.commit_offload/wait_and_copyout", exc)
             # Returning here would capture a graph that never adds the CPU rows.
+            self._join_side_stream(torch.cuda.current_stream(), use_side_stream)
             raise RuntimeError(
                 f"CPU graph offload launch_wait_and_copyout failed: layer={layer_id}"
             ) from exc
@@ -1254,6 +1276,7 @@ class CudaGraphOffloadContext:
                 )
         except Exception as exc:
             # Without this kernel, timeouts and daemon errors are never counted.
+            self._join_side_stream(torch.cuda.current_stream(), use_side_stream)
             raise RuntimeError(
                 f"CPU graph offload wait-status accumulation failed: layer={layer_id}"
             ) from exc

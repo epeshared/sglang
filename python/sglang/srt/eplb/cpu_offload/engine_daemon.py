@@ -39,6 +39,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 from sglang.srt.eplb.cpu_offload import trace as _trace
 from sglang.srt.eplb.cpu_offload.config import CpuOffloadConfig, skip_weight_upload
+from sglang.srt.eplb.cpu_offload.cuda_graph_offload import remote_trace_kwargs
 from sglang.srt.eplb.cpu_offload.metrics import CpuOffloadMetrics
 
 logger = logging.getLogger(__name__)
@@ -883,10 +884,7 @@ class DaemonBackend:
             int(dev_topk_weights.data_ptr()),
             int(n_tokens),
         )
-        if trace_events is None:
-            rm.launch_submit(*args)
-        else:
-            rm.launch_submit(*args, trace_events=trace_events)
+        rm.launch_submit(*args, **remote_trace_kwargs(rm.launch_submit, trace_events))
         # PCIe accounting: D2H transfers only (input, ids, weights).
         spec = self._layer_specs[layer_id]
         in_bytes = n_tokens * spec.hidden_size * 2
@@ -915,9 +913,10 @@ class DaemonBackend:
         rm = self._layers.get(layer_id)
         if rm is None:
             raise KeyError(f"DaemonBackend: layer {layer_id} not registered")
-        kwargs = {"max_spins": int(self._config.cpu_offload_max_spin)}
-        if trace_events is not None:
-            kwargs["trace_events"] = trace_events
+        kwargs = {
+            "max_spins": int(self._config.cpu_offload_max_spin),
+            **remote_trace_kwargs(rm.launch_wait_and_copyout, trace_events),
+        }
         rm.launch_wait_and_copyout(
             int(cuda_stream),
             int(dev_output.data_ptr()),

@@ -40,7 +40,7 @@ class TraceKwargsTests(unittest.TestCase):
             pass
 
         ev = _events()
-        self.assertEqual(cgo._remote_trace_kwargs(launch, ev, {"a": 1}), {})
+        self.assertEqual(cgo.remote_trace_kwargs(launch, {"a": 1}, ev), {})
         self.assertEqual(ev.unsupported_reasons, ["remote_moe_trace_events_unsupported"])
 
     def test_method_with_trace_events_gets_them(self):
@@ -53,12 +53,12 @@ class TraceKwargsTests(unittest.TestCase):
         for fn in (named, var_kw):
             ev = _events()
             self.assertEqual(
-                cgo._remote_trace_kwargs(fn, ev, {"a": 1}), {"trace_events": {"a": 1}}
+                cgo.remote_trace_kwargs(fn, {"a": 1}, ev), {"trace_events": {"a": 1}}
             )
             self.assertEqual(ev.unsupported_reasons, [])
 
     def test_no_events_passes_nothing(self):
-        self.assertEqual(cgo._remote_trace_kwargs(lambda: None, None, {}), {})
+        self.assertEqual(cgo.remote_trace_kwargs(lambda: None, None), {})
 
 
 class HitCapacityTests(unittest.TestCase):
