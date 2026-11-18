@@ -14,7 +14,7 @@ import os
 import typing
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call, patch
 
 _SRT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -249,6 +249,7 @@ class TestSelectorPicksAnOwnedExpert(unittest.TestCase):
         counts = torch.zeros(16)
         counts[9] = 500.0  # traffic exists, but not on any expert we own
         loop._global_count_accum = {0: counts}
+        loop._registry.get(0).assign_slot(0, 2)
 
         gctx = MagicMock()
         gctx.initialized = True
@@ -263,6 +264,23 @@ class TestSelectorPicksAnOwnedExpert(unittest.TestCase):
 
         # Better to offload nothing than to offload someone else's expert.
         self.assertEqual(loop._registry.get(0).get_slot(0), -1)
+        gctx.update_slot.assert_called_once_with(0, -1)
+
+    def test_force_no_slot_clears_all_registered_graph_layers(self):
+        from sglang.srt.eplb.cpu_offload import cuda_graph_offload as graph
+
+        loop = _loop(_cfg())
+        loop._registry.get(0).assign_slot(1, 2)
+        gctx = MagicMock(initialized=True)
+        gctx.registered_layer_ids.return_value = [0, 1]
+        with (
+            patch.dict(os.environ, {"CPU_OFFLOAD_FORCE_NO_SLOT": "1"}),
+            patch.object(graph, "get_cuda_graph_offload_ctx", return_value=gctx),
+        ):
+            loop._run_once()
+
+        self.assertEqual(loop._registry.get(0).get_slot(1), -1)
+        self.assertEqual(gctx.update_slot.call_args_list, [call(0, -1), call(1, -1)])
 
 
 class TestOwnershipSourceAssertion(unittest.TestCase):
@@ -295,7 +313,7 @@ class TestOwnershipSourceAssertion(unittest.TestCase):
 
         return _Meta()
 
-    def _run(self, module, meta):
+    def _run(self, module, meta, layer_id=0):
         import sys
         import types
 
@@ -306,7 +324,7 @@ class TestOwnershipSourceAssertion(unittest.TestCase):
         saved = sys.modules.get("sglang.srt.eplb.expert_location")
         sys.modules["sglang.srt.eplb.expert_location"] = mod
         try:
-            mlh._assert_expert_block_sources_agree(module, 0)
+            mlh._assert_expert_block_sources_agree(module, 0, layer_id)
         finally:
             if saved is not None:
                 sys.modules["sglang.srt.eplb.expert_location"] = saved
@@ -328,6 +346,11 @@ class TestOwnershipSourceAssertion(unittest.TestCase):
 
     def test_missing_metadata_is_not_an_error(self):
         self._run(self._module(0, 4), None)
+
+    def test_mismatch_on_later_layer_is_rejected(self):
+        rows = [[0, 1, 2, 3, 4, 5, 6, 7], [4, 5, 6, 7, 0, 1, 2, 3]]
+        with self.assertRaisesRegex(RuntimeError, "layer 1"):
+            self._run(self._module(0, 4), self._meta(rows, 4), layer_id=1)
 
 
 class TestPlacementMapAgreesWithWeightLoader(unittest.TestCase):

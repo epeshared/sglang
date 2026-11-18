@@ -103,8 +103,7 @@ def begin_cpu_offload(
             if gctx is None or not gctx.initialized or not gctx.has_layer(layer_id):
                 raise RuntimeError(f"CPU 图 offload 未就绪：layer={layer_id}")
             cpu_slot = rt.local_cpu_slot(layer_id)
-            if cpu_slot < 0:
-                raise RuntimeError(f"CPU 图捕获前没有分配专家槽位：layer={layer_id}")
+            # 空槽位由设备哨兵表示，仍需捕获完整提交和合并路径。
             stream = torch.cuda.current_stream().cuda_stream
             _local_lo, _local_hi = -1, -1
             try:
@@ -137,7 +136,10 @@ def begin_cpu_offload(
             ctx["use_cuda_graph_offload"] = True
             ctx["gctx"] = gctx
             rt.metrics.record_pairs_seen(int(topk_ids.numel()))
-            rt.metrics.record_offload(rt.local_rank, cpu_slot, ctx.get("num_tokens", 0))
+            if cpu_slot >= 0:
+                rt.metrics.record_offload(
+                    rt.local_rank, cpu_slot, ctx.get("num_tokens", 0)
+                )
             return ctx
         except Exception as e:
             raise RuntimeError(f"CPU 图 offload 捕获失败：layer={layer_id}") from e

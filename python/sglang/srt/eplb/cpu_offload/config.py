@@ -78,6 +78,15 @@ def _env_bool(name: str, default: bool) -> bool:
     return v.lower() in ("1", "true", "yes", "y", "on")
 
 
+def force_no_slot() -> bool:
+    """保持 CPU offload 已挂接，同时清空各层专家槽位。"""
+    return os.environ.get("CPU_OFFLOAD_FORCE_NO_SLOT", "").strip() in (
+        "1",
+        "true",
+        "True",
+    )
+
+
 def _parse_int_list(s: Optional[str]) -> Optional[list[int]]:
     if s is None or s == "":
         return None

@@ -16,7 +16,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
 
-from sglang.srt.eplb.cpu_offload.config import CpuOffloadConfig
+from sglang.srt.eplb.cpu_offload.config import CpuOffloadConfig, force_no_slot
 
 
 @dataclass
@@ -205,11 +205,7 @@ class CpuShadowRegistry:
         # offload path is wired up but never actually steals tokens.
         # Used for correctness validation: with this set, output should
         # be byte-identical to a GPU-only run.
-        if os.environ.get("CPU_OFFLOAD_FORCE_NO_SLOT", "").strip() in (
-            "1",
-            "true",
-            "True",
-        ):
+        if force_no_slot():
             for st in self._ranks.values():
                 if st.active:
                     st.clear_slot()

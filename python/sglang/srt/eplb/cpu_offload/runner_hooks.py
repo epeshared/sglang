@@ -8,6 +8,7 @@ import os
 from contextlib import contextmanager
 
 from sglang.srt.eplb.cpu_offload import step_trace
+from sglang.srt.eplb.cpu_offload.config import force_no_slot
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +127,7 @@ class RunnerView:
             raise RuntimeError("CPU 图 offload 未连接守护进程")
 
         n_registered = 0
+        keep_empty = force_no_slot()
         for layer_id in engine.registered_layers():
             # Get the RemoteMOE instance from DaemonBackend
             rm = daemon._layers.get(layer_id)
@@ -135,16 +137,10 @@ class RunnerView:
                 raise RuntimeError(f"CPU 图 offload 层登记失败：layer={layer_id}")
             n_registered += 1
 
-            # Ensure a cpu_slot is assigned BEFORE graph capture so the
-            # offload kernels get recorded.  The cpu_slot constant is
-            # baked into the CUDA graph at capture time (the comparison
-            # kernel ``topk_ids == cpu_slot`` records the scalar value),
-            # so it MUST be the correct per-rank expert id — not a shared
-            # placeholder like 0 (which would make all ranks filter the
-            # same expert and produce identical token counts).
-            # This is done per-layer since each MoE layer can have a
-            # different hot expert offloaded to CPU.
-            if rt.local_cpu_slot(layer_id) < 0:
+            # 图读取设备槽位，空槽位同样能捕获并在回放前更新。
+            if keep_empty:
+                rt.registry.local_state().clear_slot(layer_id)
+            elif rt.local_cpu_slot(layer_id) < 0:
                 try:
                     state = rt.registry.local_state()
                     if state is not None and state.active:

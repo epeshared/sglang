@@ -37,7 +37,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 from sglang.srt.eplb.cpu_offload import trace as _trace
-from sglang.srt.eplb.cpu_offload.config import CpuOffloadConfig
+from sglang.srt.eplb.cpu_offload.config import CpuOffloadConfig, force_no_slot
 from sglang.srt.eplb.cpu_offload.metrics import CpuOffloadMetrics
 from sglang.srt.eplb.cpu_offload.shadow_state import (
     CpuShadowRegistry,
@@ -671,17 +671,25 @@ class FastLoopScheduler:
         cfg = self._config
         if _MOE_TRACE:
             _trace.hit("loop.run_once")
-        # Debug short-circuit: keep cpu_slot=-1 on every rank, every layer.
         import os as _os
 
-        if _os.environ.get("CPU_OFFLOAD_FORCE_NO_SLOT", "").strip() in (
-            "1",
-            "true",
-            "True",
-        ):
+        gctx = None
+        try:
+            from sglang.srt.eplb.cpu_offload.cuda_graph_offload import (
+                get_cuda_graph_offload_ctx,
+            )
+
+            gctx = get_cuda_graph_offload_ctx()
+        except Exception:
+            gctx = None
+
+        if force_no_slot():
             for st in self._registry._ranks.values():
                 if st.active:
                     st.clear_slot()
+            if gctx is not None and gctx.initialized:
+                for layer_id in gctx.registered_layer_ids():
+                    gctx.update_slot(layer_id, -1)
             return
         # When the user requested the "last GPU slot of this rank" pinning
         # strategy, the bootstrap already installed the correct per-layer
@@ -726,16 +734,6 @@ class FastLoopScheduler:
         layer_expert_counts: dict[
             int, torch.Tensor
         ] = {}  # layer_id -> [N] float, cross-rank sum
-        gctx = None
-        try:
-            from sglang.srt.eplb.cpu_offload.cuda_graph_offload import (
-                get_cuda_graph_offload_ctx,
-            )
-
-            gctx = get_cuda_graph_offload_ctx()
-        except Exception:
-            gctx = None
-
         if gctx is not None and gctx.initialized:
             for layer_id, accum in list(self._global_count_accum.items()):
                 if accum.sum().item() > 0:
@@ -921,12 +919,7 @@ class FastLoopScheduler:
         if gctx is not None and gctx.initialized and local_rank is not None:
             for layer_id, assignments in layer_assignments.items():
                 if local_rank in assignments:
-                    new_slot = assignments[local_rank]
-                    if new_slot >= 0:
-                        try:
-                            gctx.update_slot(layer_id, new_slot)
-                        except Exception:
-                            pass
+                    gctx.update_slot(layer_id, assignments[local_rank])
 
         # ----------------------------------------------------------------
         # Result print — always emitted so slot decisions are observable.

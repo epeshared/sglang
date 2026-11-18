@@ -173,8 +173,7 @@ def maybe_register_mxfp4_moe_layer_before_marlin(layer) -> bool:
 
     engine = runtime.engine
     engine.init_runtime()
-    if len(engine.registered_layers()) == 0:
-        _assert_expert_block_sources_agree(layer, runtime.local_rank)
+    _assert_expert_block_sources_agree(layer, runtime.local_rank, layer_id)
 
     # 若 create_weights 对齐填充了尾部列/行，仅截取真实逻辑维度切片后拷至 CPU。
     gu_u8 = _to_cpu_uint8_contig(w13[:, : 2 * intermediate, : hidden_size // 2])
@@ -234,7 +233,7 @@ def _to_cpu_contig(t) -> torch.Tensor:
     return t.contiguous()
 
 
-def _assert_expert_block_sources_agree(module, local_rank: int) -> None:
+def _assert_expert_block_sources_agree(module, local_rank: int, layer_id: int) -> None:
     """Fail loudly if the two "which experts are mine" answers disagree.
 
     Two different expressions are in play and only one of them decides what
@@ -273,26 +272,28 @@ def _assert_expert_block_sources_agree(module, local_rank: int) -> None:
             get_global_expert_location_metadata,
         )
 
-        meta = get_global_expert_location_metadata()
-        if meta is None:
-            return  # nothing to compare against yet
-        n_phys = int(meta.num_local_physical_experts)
-        phys = meta.physical_to_logical_map
-        row = phys[0, local_rank * n_phys : (local_rank + 1) * n_phys]
-        derived = {int(x) for x in row.tolist() if int(x) >= 0}
-    except Exception:
-        return  # metadata unavailable; nothing to assert
+    except ImportError:
+        return
+    meta = get_global_expert_location_metadata()
+    if meta is None:
+        return
+    n_phys = int(meta.num_local_physical_experts)
+    phys = meta.physical_to_logical_map
+    if not 0 <= layer_id < phys.shape[0]:
+        raise RuntimeError(f"CPU offload 专家映射缺少第 {layer_id} 层")
+    row = phys[layer_id, local_rank * n_phys : (local_rank + 1) * n_phys]
+    derived = {int(x) for x in row.tolist() if int(x) >= 0}
 
     if derived == authoritative:
         return
     raise RuntimeError(
         "cpu_offload: GPU-expert ownership sources DISAGREE on rank "
-        f"{local_rank}.\n"
+        f"{local_rank}, layer {layer_id}.\n"
         f"  authoritative (weight loader + StandardDispatcher): "
         f"moe_ep_rank={ep_rank} num_local_experts={n_local} -> [{lo}, {hi})\n"
         f"  derived (read by fast_loop's candidate filter and "
         f"cuda_graph_offload's local_expert_lo/hi):\n"
-        f"    num_local_physical_experts={n_phys}, layer-0 slice -> "
+        f"    num_local_physical_experts={n_phys}, layer-{layer_id} slice -> "
         f"{sorted(derived)[:8]}{'...' if len(derived) > 8 else ''}\n"
         "  The fast loop would restrict cpu_slot to the wrong expert set, so "
         "every offloaded token\n"
@@ -366,8 +367,7 @@ def register_model_moe_layers(model, runtime) -> int:
                 raise RuntimeError(
                     f"cpu_offload: layer {layer_id} 标记为已在重排前预注册，但引擎未持有该层"
                 )
-            if registered == 0:
-                _assert_expert_block_sources_agree(experts, local_rank)
+            _assert_expert_block_sources_agree(experts, local_rank, layer_id)
             registered += 1
             continue
 
@@ -450,10 +450,7 @@ def register_model_moe_layers(model, runtime) -> int:
                 ),
             )
 
-        if registered == 0:
-            # Once per rank, on the first MoE layer: the check is about the
-            # placement rule, which is identical for every layer.
-            _assert_expert_block_sources_agree(experts, local_rank)
+        _assert_expert_block_sources_agree(experts, local_rank, layer_id)
 
         engine.register_layer(spec, weights)
         registered += 1

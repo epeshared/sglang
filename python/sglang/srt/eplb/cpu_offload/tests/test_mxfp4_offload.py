@@ -281,7 +281,7 @@ class TestMarlinPreRepackStreamingHook(unittest.TestCase):
             self.assertEqual(tuple(calls[0]["down_packed"].shape), (4, 64, 32))
             self.assertEqual(tuple(calls[0]["gate_up_scale"].shape), (4, 128, 2))
             self.assertEqual(tuple(calls[0]["down_scale"].shape), (4, 64, 2))
-            check_owner.assert_called_once_with(layer, 2)
+            check_owner.assert_called_once_with(layer, 2, 5)
 
             # 模拟 Marlin 原地重排把 w13_weight 变形并删除 *_scale_inv
             layer.w13_weight = torch.nn.Parameter(
