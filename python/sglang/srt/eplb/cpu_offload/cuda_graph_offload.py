@@ -125,6 +125,11 @@ _DROP_CPU_CONTRIB = _env_bool("CPU_OFFLOAD_DROP_CPU_CONTRIB", False)
 # Read once at import; only takes effect for streams created afterwards.
 _SIDE_STREAM_HIGH_PRIORITY = _env_bool("CPU_OFFLOAD_SIDE_STREAM_HIGH_PRIORITY", False)
 
+# Make the main stream wait until the side stream has issued this layer's submit
+# before it starts the local experts, so the fence and submit run without GEMMs
+# competing for SMs. Read at each begin_offload; takes effect for graphs captured afterwards.
+_MAIN_WAITS_SUBMIT = _env_bool("CPU_OFFLOAD_MAIN_WAITS_SUBMIT", False)
+
 
 class CudaGraphOffloadContext:
     """Per-rank context for CUDA-graph-compatible CPU offload.
@@ -423,8 +428,9 @@ class CudaGraphOffloadContext:
             )
             self._offload_stream = torch.cuda.Stream(priority=priority)
             logger.info(
-                "[cuda_graph_offload] side stream priority=%d",
+                "[cuda_graph_offload] side stream priority=%d main_waits_submit=%s",
                 self._offload_stream.priority,
+                _MAIN_WAITS_SUBMIT,
             )
 
             # 合并准备段：开关开、绑定在才启用，否则照原路径走。
@@ -1199,6 +1205,10 @@ class CudaGraphOffloadContext:
                     f"CPU_OFFLOAD_PREFETCH_NEXT_LAYER=0",
                     flush=True,
                 )
+
+        # Also waits for the next-layer prefetch issued above, when prefetch is enabled.
+        if _MAIN_WAITS_SUBMIT and use_side_stream:
+            main_stream.wait_stream(off_stream)
 
         # Diagnostic: log first few successful captures
         # Build masked topk_ids for GPU MoE (mask cpu_slot → -1)

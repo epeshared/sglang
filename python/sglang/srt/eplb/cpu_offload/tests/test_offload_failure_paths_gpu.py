@@ -104,11 +104,26 @@ class _GraphRemote:
             out[:ntokens].copy_(self.out_host[:ntokens], non_blocking=True)
 
 
-def _make_ctx(**remote_kw):
+class _SlowSubmitRemote(_GraphRemote):
+    """Submit sleeps on the side stream, then sets a marker the main stream can read."""
+
+    SLEEP_CYCLES = 20_000_000  # ~10 ms on an L20; arbitrary, just far longer than the main-stream copy
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self.marker = torch.zeros(1, dtype=torch.int32, device="cuda")
+
+    def launch_submit(self, stream_ptr: int, *args, **kwargs) -> None:
+        with torch.cuda.stream(torch.cuda.ExternalStream(stream_ptr)):
+            torch.cuda._sleep(self.SLEEP_CYCLES)
+            self.marker.fill_(1)
+
+
+def _make_ctx(remote_cls=None, **remote_kw):
     ctx = cgo.CudaGraphOffloadContext(hidden_size=H, topk=K, max_tokens=T, max_hits=T)
     assert ctx.initialize()
     ctx._prefetch_enabled = False
-    remote = _GraphRemote(ctx, **remote_kw)
+    remote = (remote_cls or _GraphRemote)(ctx, **remote_kw)
     ctx.register_layer_from_daemon(LAYER, remote, spec=LayerSpec(LAYER, 4, K, H, H))
     ctx.update_slot(LAYER, SLOT)
     return ctx, remote
@@ -142,6 +157,39 @@ class _Layer:
         with torch.cuda.graph(graph):
             self.forward()
         return graph
+
+
+class _OrderLayer(_Layer):
+    """Reads the submit marker where the local experts would start."""
+
+    def __init__(self, ctx, marker):
+        super().__init__(ctx)
+        self.marker = marker
+        self.seen = torch.zeros_like(marker)
+
+    def forward(self):
+        stream = torch.cuda.current_stream().cuda_stream
+        res = self.ctx.begin_offload(LAYER, self.hidden, self.ids, self.weights, SLOT, stream)
+        self.seen.copy_(self.marker)
+        self.final.copy_(self.base)
+        self.ctx.commit_offload(res, self.final)
+
+
+def _seen_per_replay(main_waits, replays=3):
+    with patch.object(cgo, "_MAIN_WAITS_SUBMIT", main_waits):
+        ctx, remote = _make_ctx(remote_cls=_SlowSubmitRemote)
+        layer = _OrderLayer(ctx, remote.marker)
+        graph = layer.capture()
+    seen = []
+    for _ in range(replays):
+        remote.marker.zero_()
+        layer.seen.fill_(-1)
+        remote.answer(error_code=0, rows=[0.0, 0.0])
+        torch.cuda.synchronize()
+        graph.replay()
+        torch.cuda.synchronize()
+        seen.append(int(layer.seen.item()))
+    return seen
 
 
 def _trace_on(events):
@@ -224,6 +272,13 @@ class GraphReplayTests(unittest.TestCase):
     def test_default_side_stream_priority(self):
         ctx, _ = _make_ctx()
         self.assertEqual(ctx._offload_stream.priority, 0)
+
+    def test_main_waits_submit_orders_local_experts_after_submit(self):
+        self.assertEqual(_seen_per_replay(main_waits=True), [1, 1, 1])
+
+    def test_default_main_stream_runs_ahead_of_submit(self):
+        # Shows the ordering test can fail: without the wait, the main stream reads the marker first.
+        self.assertEqual(_seen_per_replay(main_waits=False), [0, 0, 0])
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA and moe_cpu_engine")
