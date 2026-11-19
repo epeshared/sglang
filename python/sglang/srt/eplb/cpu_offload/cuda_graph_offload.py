@@ -135,6 +135,15 @@ _MAIN_WAITS_SUBMIT = _env_bool("CPU_OFFLOAD_MAIN_WAITS_SUBMIT", False)
 # Requires fused_prepare. Read once at import; takes effect for graphs captured afterwards.
 _DMA_SUBMIT = _env_bool("CPU_OFFLOAD_DMA_SUBMIT", False)
 
+# The side stream's gather kernel writes the int8 input straight into the mapped
+# slot payload and publishes the request itself, replacing the three input copies
+# and the copy-submit. Requires copy-submit and GPU int8 quant. Read once at import.
+_DIRECT_IN = _env_bool("CPU_OFFLOAD_DIRECT_IN", False)
+
+# The combine kernel reads the daemon output straight from the mapped slot payload,
+# replacing the output copy. Requires the fused scatter-add combine. Read once at import.
+_DIRECT_OUT = _env_bool("CPU_OFFLOAD_DIRECT_OUT", False)
+
 
 class CudaGraphOffloadContext:
     """Per-rank context for CUDA-graph-compatible CPU offload.
@@ -434,10 +443,12 @@ class CudaGraphOffloadContext:
             self._offload_stream = torch.cuda.Stream(priority=priority)
             logger.info(
                 "[cuda_graph_offload] side stream priority=%d main_waits_submit=%s "
-                "dma_submit=%s",
+                "dma_submit=%s direct_in=%s direct_out=%s",
                 self._offload_stream.priority,
                 _MAIN_WAITS_SUBMIT,
                 _DMA_SUBMIT,
+                _DIRECT_IN,
+                _DIRECT_OUT,
             )
 
             # 合并准备段：开关开、绑定在才启用，否则照原路径走。
@@ -470,6 +481,11 @@ class CudaGraphOffloadContext:
                 raise RuntimeError(
                     "CPU_OFFLOAD_DMA_SUBMIT=1 needs fused_prepare "
                     "(CPU_OFFLOAD_FUSED_PREPARE and the engine binding)"
+                )
+            if _DIRECT_IN and not (_DMA_SUBMIT and self._gpu_quant):
+                raise RuntimeError(
+                    "CPU_OFFLOAD_DIRECT_IN=1 needs CPU_OFFLOAD_DMA_SUBMIT=1 "
+                    "and CPU_OFFLOAD_GPU_QUANT on"
                 )
             if _DROP_CPU_CONTRIB:
                 print(
@@ -955,6 +971,7 @@ class CudaGraphOffloadContext:
         )
         # A fused_prepare fallback leaves the staging unwritten; keep the kernel submit then.
         dma_submit = fused is not None and dma_args is not None
+        direct_in = _DIRECT_IN and dma_submit
         if fused is not None:
             slot_weight, masked_topk_ids = fused
             token_mask = None
@@ -1139,7 +1156,22 @@ class CudaGraphOffloadContext:
                 # 2. Gather: copy hidden rows at hit positions → compact_input_buf;
                 #    write ids[:,0] = cpu_slot and weights[:,0] = slot_weight.
                 #    Columns 1..K-1 stay at pre-init -1 / 0 (daemon ignores them).
-                if self._gpu_quant:
+                if direct_in:
+                    rc = _engine.cpu_client_cuda_gather_submit_int8(
+                        stream=off_stream_ptr,
+                        src_h=int(hidden_states.data_ptr()),
+                        src_w_col0=int(slot_weight.data_ptr()),
+                        hit_indices_dev=int(self._hit_indices_buf.data_ptr()),
+                        slot_dev=int(cpu_weight_slot_buf.data_ptr()),
+                        has_hit_dev=int(self._has_any_hit_buf.data_ptr()),
+                        max_hits=self.max_hits,
+                        H=self.hidden_size,
+                        K=self.topk,
+                        **rm.direct_in_args(ntokens=self.max_hits),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"gather_submit_int8 err={rc}")
+                elif self._gpu_quant:
                     _engine.cpu_client_cuda_gather_compact_int8(
                         off_stream_ptr,
                         int(hidden_states.data_ptr()),
@@ -1199,6 +1231,7 @@ class CudaGraphOffloadContext:
                     else 0,
                     input_is_int8=self._gpu_quant,
                     **({"dma_submit": True} if dma_submit else {}),
+                    **({"direct_in": True} if direct_in else {}),
                     **remote_trace_kwargs(
                         rm.launch_submit,
                         step_cpu_events.submit_events()
@@ -1303,6 +1336,7 @@ class CudaGraphOffloadContext:
                 output_ptr=int(self._compact_output_buf.data_ptr()),
                 ntokens=self.max_hits,
                 max_spins=self.max_spins,
+                **({"direct_out": True} if _DIRECT_OUT else {}),
                 **remote_trace_kwargs(
                     rm.launch_wait_and_copyout,
                     step_cpu_events.wait_events()
@@ -1395,6 +1429,27 @@ class CudaGraphOffloadContext:
             final_hidden_states.dtype == torch.bfloat16
             and final_hidden_states.is_contiguous()
         )
+        if _DIRECT_OUT:
+            # _compact_output_buf was never filled, so no combine path B fallback.
+            if not fused_add_ok:
+                raise RuntimeError(
+                    "CPU_OFFLOAD_DIRECT_OUT=1 needs a contiguous bf16 "
+                    f"final_hidden_states, got {final_hidden_states.dtype}"
+                )
+            import moe_cpu_engine as _engine
+
+            rc = _engine.cpu_client_cuda_scatter_add_host_status(
+                stream=int(ctx["stream"]),
+                src=rm.direct_out_src(),
+                dst=int(final_hidden_states.data_ptr()),
+                hit_indices_dev=int(self._hit_indices_buf.data_ptr()),
+                status_dev=self._status_dev,
+                max_hits=self.max_hits,
+                H=self.hidden_size,
+            )
+            if rc != 0:
+                raise RuntimeError(f"scatter_add_host_status err={rc}")
+            return final_hidden_states
         if fused_add_ok:
             try:
                 import moe_cpu_engine as _engine
