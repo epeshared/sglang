@@ -130,6 +130,11 @@ _SIDE_STREAM_HIGH_PRIORITY = _env_bool("CPU_OFFLOAD_SIDE_STREAM_HIGH_PRIORITY", 
 # competing for SMs. Read at each begin_offload; takes effect for graphs captured afterwards.
 _MAIN_WAITS_SUBMIT = _env_bool("CPU_OFFLOAD_MAIN_WAITS_SUBMIT", False)
 
+# Replace the side stream's fence and submit kernels with two copies into the slot
+# header; fused_prepare stages the seq, opcode and params on the main stream.
+# Requires fused_prepare. Read once at import; takes effect for graphs captured afterwards.
+_DMA_SUBMIT = _env_bool("CPU_OFFLOAD_DMA_SUBMIT", False)
+
 
 class CudaGraphOffloadContext:
     """Per-rank context for CUDA-graph-compatible CPU offload.
@@ -428,9 +433,11 @@ class CudaGraphOffloadContext:
             )
             self._offload_stream = torch.cuda.Stream(priority=priority)
             logger.info(
-                "[cuda_graph_offload] side stream priority=%d main_waits_submit=%s",
+                "[cuda_graph_offload] side stream priority=%d main_waits_submit=%s "
+                "dma_submit=%s",
                 self._offload_stream.priority,
                 _MAIN_WAITS_SUBMIT,
+                _DMA_SUBMIT,
             )
 
             # 合并准备段：开关开、绑定在才启用，否则照原路径走。
@@ -459,6 +466,11 @@ class CudaGraphOffloadContext:
                 ),
                 flush=True,
             )
+            if _DMA_SUBMIT and self._fused_prepare_fn is None:
+                raise RuntimeError(
+                    "CPU_OFFLOAD_DMA_SUBMIT=1 needs fused_prepare "
+                    "(CPU_OFFLOAD_FUSED_PREPARE and the engine binding)"
+                )
             if _DROP_CPU_CONTRIB:
                 print(
                     "[cuda_graph_offload] drop_cpu_contrib=ON: CPU rows are "
@@ -758,6 +770,7 @@ class CudaGraphOffloadContext:
         cpu_slot_buf: torch.Tensor,
         expert_count_acc: Optional[torch.Tensor],
         stream: int,
+        dma_args: Optional[dict] = None,
     ) -> Optional[tuple]:
         """用一个单块 kernel 写出准备段的全部结果。
 
@@ -814,6 +827,7 @@ class CudaGraphOffloadContext:
                     int(num_tokens),
                     int(topk_k),
                     int(self.max_hits),
+                    **(dma_args or {}),
                 )
             except Exception as exc:
                 rc = None
@@ -921,13 +935,26 @@ class CudaGraphOffloadContext:
         # CPU_OFFLOAD_FUSED_PREPARE=1 时，下面 else 里这串小算子和副流上的
         # collect_hit_indices 合成一个 kernel 一次做完；条件不满足或启动失败
         # 返回 None，照原路径走，结果相同。开关关时这里只多一次 is None 判断。
+        # dma_args: fused_prepare also stages this layer's request for copy-submit.
+        dma_args = (
+            rm.dma_submit_args(ntokens=self.max_hits, input_is_int8=self._gpu_quant)
+            if _DMA_SUBMIT and self._fused_prepare_fn is not None
+            else None
+        )
         fused = (
             self._launch_fused_prepare(
-                topk_ids, topk_weights, cpu_slot_buf, expert_count_acc, stream
+                topk_ids,
+                topk_weights,
+                cpu_slot_buf,
+                expert_count_acc,
+                stream,
+                dma_args=dma_args,
             )
             if self._fused_prepare_fn is not None
             else None
         )
+        # A fused_prepare fallback leaves the staging unwritten; keep the kernel submit then.
+        dma_submit = fused is not None and dma_args is not None
         if fused is not None:
             slot_weight, masked_topk_ids = fused
             token_mask = None
@@ -1171,6 +1198,7 @@ class CudaGraphOffloadContext:
                     if self._gpu_quant
                     else 0,
                     input_is_int8=self._gpu_quant,
+                    **({"dma_submit": True} if dma_submit else {}),
                     **remote_trace_kwargs(
                         rm.launch_submit,
                         step_cpu_events.submit_events()
