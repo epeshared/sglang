@@ -89,18 +89,19 @@ def end_layer(step):
         step_trace.mark_layer_done(step)
 
 
-def record_layer_err(*, layer_id, topk_ids, mixed, masked, full):
+def record_layer_err(*, layer_id, topk_ids, mixed, masked, full, hit=None):
     """Graph-capturable: the slot is read from its device buffer on every replay."""
     from sglang.srt.eplb.cpu_offload.cuda_graph_offload import (
         get_cuda_graph_offload_ctx,
     )
 
-    slot = get_cuda_graph_offload_ctx()._cpu_slot_bufs[layer_id]
     acc = _diag_acc.get(layer_id)
     if acc is None:
         # Allocating here would land in the graph's private pool, which other graphs reuse.
         raise RuntimeError(f"diag accumulator for layer {layer_id} not prepared before capture")
-    hit = (topk_ids == slot.to(topk_ids.dtype)).any(dim=-1)
+    if hit is None:
+        slot = get_cuda_graph_offload_ctx()._cpu_slot_bufs[layer_id]
+        hit = (topk_ids == slot.to(topk_ids.dtype)).any(dim=-1)
     w = hit.to(torch.float64).unsqueeze(-1)
     f = full.double()
     d_mix = mixed.double() - f

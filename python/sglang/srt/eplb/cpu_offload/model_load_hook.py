@@ -234,9 +234,22 @@ def maybe_register_mxfp4_moe_layer_before_marlin(layer) -> bool:
 
         if not engine.has_layer(layer_id):
             raise RuntimeError(f"静态冷专家第 {layer_id} 层还未在 CPU 登记")
-        runtime.static_cold_luts[layer_id] = compact_gpu_weights(
+        lookup = compact_gpu_weights(
             layer, partition, offset, (w13, w2, w13_scale, w2_scale)
         )
+        runtime.static_cold_luts[layer_id] = lookup
+        from sglang.srt.eplb.cpu_offload.layer_hooks import DIAG_LAYER_ERR
+
+        if DIAG_LAYER_ERR:
+            layer._cpu_offload_cold_lookup = lookup
+            if partition.cold:
+                from sglang.srt.eplb.cpu_offload.static_cold_reference import (
+                    prepare_reference,
+                )
+
+                layer._cpu_offload_cold_reference = prepare_reference(
+                    layer, packed, lookup
+                )
     layer._cpu_offload_preregistered = True
 
     done_count = len(engine.registered_layers())
@@ -245,7 +258,7 @@ def maybe_register_mxfp4_moe_layer_before_marlin(layer) -> bool:
             "[cpu_offload] streamed MXFP4 layer %d to daemon before Marlin repack "
             "(E_local=%d K=%d H=%d I=%d swiglu_limit=%s, registered=%d)",
             layer_id,
-            num_experts,
+            spec.num_experts,
             top_k,
             hidden_size,
             intermediate,

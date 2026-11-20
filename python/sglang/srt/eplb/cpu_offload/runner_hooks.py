@@ -291,10 +291,6 @@ def validate_runner(runner):
             or moe.init_expert_location != "trivial"
         ):
             raise ValueError("静态冷专家要求固定的连续专家分布")
-        from sglang.srt.eplb.cpu_offload.layer_hooks import DIAG_LAYER_ERR
-
-        if DIAG_LAYER_ERR:
-            raise ValueError("静态冷专家须用单独的全量权重对照，不能开启动态专家诊断")
     quant = getattr(runner.model_config.hf_config, "quantization_config", None) or {}
     if not _is_supported_cpu_offload_quant(quant):
         raise ValueError(

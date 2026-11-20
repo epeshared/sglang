@@ -1833,16 +1833,24 @@ class FusedMoE(torch.nn.Module):
         if self._cpu_offload_observe:
             diag = None
             if cpu_context is not None and layer_hooks.DIAG_LAYER_ERR:
-                # Unmasked GPU-only reference on the same input; diagnostic only.
-                diag = (
-                    final_hidden_states.clone(),
-                    self._local_moe_output(
+                masked = final_hidden_states.clone()
+                hit = None
+                if cpu_context.get("static_cold"):
+                    from sglang.srt.eplb.cpu_offload.static_cold_reference import (
+                        same_input_reference,
+                    )
+
+                    full, hit = same_input_reference(
+                        self, dispatch_output, full_topk_output, masked
+                    )
+                else:
+                    full = self._local_moe_output(
                         hidden_states,
                         full_topk_output,
                         pre_quant_input,
                         origin_hidden_states_dim,
-                    ),
-                )
+                    )
+                diag = (masked, full, hit)
             final_hidden_states = layer_hooks.combine_cpu(
                 cpu_context, final_hidden_states
             )
@@ -1853,6 +1861,7 @@ class FusedMoE(torch.nn.Module):
                     mixed=final_hidden_states,
                     masked=diag[0],
                     full=diag[1],
+                    hit=diag[2],
                 )
 
         if self.reduce_results and (self.moe_tp_size > 1 or self.moe_ep_size > 1):
