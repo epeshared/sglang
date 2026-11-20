@@ -969,6 +969,9 @@ class CudaGraphOffloadContext:
             else None
         )
         if is_static:
+            if dma_args is not None and _DIRECT_IN:
+                # 主流只查表。等副流确认有冷专家命中，再读取共享槽里的序号。
+                dma_args = dict(dma_args, req_seq_dev=0)
             if hidden_states.dtype != torch.bfloat16 or hidden_states.shape != (
                 num_tokens,
                 self.hidden_size,
