@@ -438,6 +438,7 @@ class ModelRunner:
         self._cpu_offload_hooks = None
         if (
             getattr(get_exec().moe, "enable_cpu_offload_fast_loop", False)
+            or getattr(get_exec().moe, "cpu_offload_static_cold_map", None)
             or getattr(get_exec().moe, "enable_ep_moe_heto", False)
             or os.environ.get("CPU_OFFLOAD_TRANSPORT") in ("pinned", "anonymous")
             or os.environ.get("SGLANG_MOE_STEP_TRACE", "").lower()

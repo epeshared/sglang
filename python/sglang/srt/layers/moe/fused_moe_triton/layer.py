@@ -442,6 +442,7 @@ class FusedMoE(torch.nn.Module):
 
         self._cpu_offload_observe = (
             getattr(get_exec().moe, "enable_cpu_offload_fast_loop", False)
+            or getattr(get_exec().moe, "cpu_offload_static_cold_map", None)
             or _MOE_TRACE
             or _STEP_TRACE_ENABLED
         )

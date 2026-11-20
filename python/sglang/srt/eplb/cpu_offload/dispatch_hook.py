@@ -86,6 +86,15 @@ def begin_cpu_offload(
     # CUDA Graph capture/replay path: use SHM kernel-path offload
     # (all ops are GPU kernels → capturable and replayable).
     capturing = torch.cuda.is_current_stream_capturing()
+    from sglang.srt.eplb.cpu_offload import get_cpu_offload_runtime
+
+    runtime = get_cpu_offload_runtime()
+    if getattr(runtime, "static_cold_map", None) is not None:
+        from sglang.srt.eplb.cpu_offload.static_cold_dispatch import begin_static_cold
+
+        return begin_static_cold(
+            runtime, layer_id, hidden_states, topk_ids, topk_weights, capturing
+        )
     if capturing:
         if _MOE_TRACE:
             _trace.hit("hook.begin.capture")
@@ -95,9 +104,7 @@ def begin_cpu_offload(
             )
 
             gctx = get_cuda_graph_offload_ctx()
-            from sglang.srt.eplb.cpu_offload import get_cpu_offload_runtime
-
-            rt = get_cpu_offload_runtime()
+            rt = runtime
             if rt is None or not rt.is_active_locally():
                 return None
             if gctx is None or not gctx.initialized or not gctx.has_layer(layer_id):
@@ -197,15 +204,10 @@ def begin_cpu_offload(
     except ImportError:
         pass
 
-    try:
-        from sglang.srt.eplb.cpu_offload import get_cpu_offload_runtime
-    except ImportError:
-        return None
-
     if _MOE_TRACE:
         _trace.hit("hook.begin.eager")
 
-    rt = get_cpu_offload_runtime()
+    rt = runtime
     if rt is None or not rt.is_active_locally():
         if _MOE_TRACE:
             _trace.reason(
@@ -534,6 +536,10 @@ def commit_cpu_offload(ctx: dict, final_hidden_states: torch.Tensor) -> torch.Te
     """Phase 3: Wait for CPU completion and scatter-add."""
     if _MOE_TRACE:
         _trace.hit("hook.commit")
+    if ctx.get("static_cold"):
+        from sglang.srt.eplb.cpu_offload.static_cold_dispatch import commit_static_cold
+
+        return commit_static_cold(ctx, final_hidden_states)
     # CUDA-Graph-capturable path (SHM kernel path)
     if ctx.get("use_cuda_graph_offload"):
         if _MOE_TRACE:

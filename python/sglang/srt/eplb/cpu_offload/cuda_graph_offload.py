@@ -41,6 +41,10 @@ from typing import Optional
 import torch
 
 from sglang.srt.eplb.cpu_offload import trace as _trace
+from sglang.srt.eplb.cpu_offload.static_cold_kernels import (
+    gather_static_cold,
+    prepare_static_cold,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -235,6 +239,7 @@ class CudaGraphOffloadContext:
         # 路由匹配用全局编号；CPU 计算和预取用权重下标。
         self._cpu_weight_slot_bufs: dict[int, torch.Tensor] = {}
         self._layer_specs: dict = {}
+        self._static_cold_luts: dict[int, torch.Tensor] = {}
 
         # Dedicated fast-loop expert traffic counter: one persistent
         # [_EXPERT_ACC_SIZE] int64 GPU tensor PER LAYER, keyed by layer_id.
@@ -537,7 +542,7 @@ class CudaGraphOffloadContext:
         return True
 
     def register_layer_from_daemon(
-        self, layer_id: int, remote_moe: object, *, spec=None
+        self, layer_id: int, remote_moe: object, *, spec=None, cold_lut=None
     ) -> bool:
         """Store a reference to the DaemonBackend's RemoteMOE for this layer.
 
@@ -549,6 +554,10 @@ class CudaGraphOffloadContext:
         """
         if not self._initialized:
             return False
+        if cold_lut is not None:
+            if self.max_hits < self.max_tokens:
+                raise ValueError("静态冷专家要求命中行容量覆盖全部 token")
+            self._static_cold_luts[layer_id] = cold_lut
         if hasattr(remote_moe, "_submitted_seq_dev"):
             remote_moe._submitted_seq_dev = self._submitted_seq_dev
             remote_moe._submitted_seq_buf = self._submitted_seq_buf
@@ -934,6 +943,8 @@ class CudaGraphOffloadContext:
 
         num_tokens = topk_ids.shape[0]
         topk_k = topk_ids.shape[1]
+        cold_lut = self._static_cold_luts.get(layer_id)
+        is_static = cold_lut is not None
 
         # Skip if num_tokens exceeds scratch buffer capacity.
         # This happens during prefill/extend capture (e.g. bs=160).
@@ -954,21 +965,35 @@ class CudaGraphOffloadContext:
         # dma_args: fused_prepare also stages this layer's request for copy-submit.
         dma_args = (
             rm.dma_submit_args(ntokens=self.max_hits, input_is_int8=self._gpu_quant)
-            if _DMA_SUBMIT and self._fused_prepare_fn is not None
+            if _DMA_SUBMIT and (is_static or self._fused_prepare_fn is not None)
             else None
         )
-        fused = (
-            self._launch_fused_prepare(
-                topk_ids,
-                topk_weights,
-                cpu_slot_buf,
-                expert_count_acc,
-                stream,
-                dma_args=dma_args,
+        if is_static:
+            if (
+                hidden_states.dtype != torch.bfloat16
+                or hidden_states.shape != (num_tokens, self.hidden_size)
+            ):
+                raise ValueError("静态冷专家需要与图缓冲宽度一致的 BF16 隐藏状态")
+            hidden_states = hidden_states.contiguous()
+            fused = (
+                None,
+                prepare_static_cold(
+                    self, cold_lut, topk_ids, topk_weights, stream, dma_args
+                ),
             )
-            if self._fused_prepare_fn is not None
-            else None
-        )
+        else:
+            fused = (
+                self._launch_fused_prepare(
+                    topk_ids,
+                    topk_weights,
+                    cpu_slot_buf,
+                    expert_count_acc,
+                    stream,
+                    dma_args=dma_args,
+                )
+                if self._fused_prepare_fn is not None
+                else None
+            )
         # A fused_prepare fallback leaves the staging unwritten; keep the kernel submit then.
         dma_submit = fused is not None and dma_args is not None
         direct_in = _DIRECT_IN and dma_submit
@@ -979,9 +1004,10 @@ class CudaGraphOffloadContext:
                 self._count_local_pairs(
                     stream, topk_ids, local_expert_lo, local_expert_hi
                 )
-                self._cpu_true_demand_counter += (
-                    self._token_mask_i_buf[:num_tokens].sum().to(torch.int64)
-                )
+                if not is_static:
+                    self._cpu_true_demand_counter += (
+                        self._token_mask_i_buf[:num_tokens].sum().to(torch.int64)
+                    )
         else:
             # ---- GPU-side filtering into persistent scratch buffers ----
             # These ops launch CUDA kernels that get recorded in the graph.
@@ -1126,6 +1152,8 @@ class CudaGraphOffloadContext:
             )
 
             step_cpu_events = begin_cpu_gpu_task(layer_id)
+            if is_static:
+                token_mask = self._cpu_topk_ids_buf[:num_tokens].ge(0).any(dim=-1)
             # 只为 trace 另算真实请求的分支数。实际 token_mask 保持原样，
             # 因而开关不会改变 padding 行是否进入 daemon，也不会污染性能对照。
             # 合并路径没有布尔 token_mask，只在 trace 开着时从 int32 那份现转一次。
@@ -1156,7 +1184,11 @@ class CudaGraphOffloadContext:
                 # 2. Gather: copy hidden rows at hit positions → compact_input_buf;
                 #    write ids[:,0] = cpu_slot and weights[:,0] = slot_weight.
                 #    Columns 1..K-1 stay at pre-init -1 / 0 (daemon ignores them).
-                if direct_in:
+                if is_static:
+                    gather_static_cold(
+                        self, rm, hidden_states, off_stream_ptr, direct_in
+                    )
+                elif direct_in:
                     rc = _engine.cpu_client_cuda_gather_submit_int8(
                         stream=off_stream_ptr,
                         src_h=int(hidden_states.data_ptr()),
@@ -1255,11 +1287,11 @@ class CudaGraphOffloadContext:
             # expert into cache while this layer's FORWARD_EXPERTS request
             # (just submitted above) and the GPU-local experts compute. Never
             # awaited — see _prefetch_next_layer().
-            if self._prefetch_enabled:
+            if self._prefetch_enabled and not is_static:
                 if _MOE_TRACE:
                     _trace.hit("gctx.begin.prefetch")
                 self._prefetch_next_layer(layer_id, rm, off_stream_ptr)
-            elif layer_id not in self._prefetch_diag_logged_layers:
+            elif not is_static and layer_id not in self._prefetch_diag_logged_layers:
                 self._prefetch_diag_logged_layers.add(layer_id)
                 print(
                     f"[cuda_graph_offload] prefetch DISABLED (layer={layer_id}): "
@@ -1280,15 +1312,20 @@ class CudaGraphOffloadContext:
         if _MOE_TRACE:
             _trace.hit("gctx.begin.ok")
 
-        return {
+        context = {
             "layer_id": layer_id,
             "stream": stream,
             "offload_stream_ptr": off_stream_ptr,
             "use_side_stream": use_side_stream,
             "masked_topk_ids": masked_topk_ids,
             "num_tokens": num_tokens,
+            "static_cold": is_static,
             "step_trace_cpu_events": step_cpu_events,
         }
+        if is_static:
+            # 防止临时连续化的输入在副流读完前被内存池复用。
+            context["static_input"] = hidden_states
+        return context
 
     def _join_side_stream(self, main_stream, use_side_stream: bool) -> None:
         # Join before raising: an unjoined side stream makes capture_end fail
@@ -1455,7 +1492,7 @@ class CudaGraphOffloadContext:
                 import moe_cpu_engine as _engine
 
                 if hasattr(_engine, "cpu_client_cuda_scatter_add_compact_status"):
-                    _engine.cpu_client_cuda_scatter_add_compact_status(
+                    rc = _engine.cpu_client_cuda_scatter_add_compact_status(
                         int(ctx["stream"]),
                         int(self._compact_output_buf.data_ptr()),
                         int(final_hidden_states.data_ptr()),
@@ -1464,6 +1501,8 @@ class CudaGraphOffloadContext:
                         self.max_hits,
                         self.hidden_size,
                     )
+                    if ctx.get("static_cold") and rc != 0:
+                        raise RuntimeError(f"静态冷专家结果加回失败，CUDA 错误码 {rc}")
                     if _MOE_TRACE:
                         _trace.hit("gctx.commit.fused_add")
                     return final_hidden_states
@@ -1477,6 +1516,9 @@ class CudaGraphOffloadContext:
                     "falling back to scatter_compact+mask+add: %s",
                     _se,
                 )
+
+        if ctx.get("static_cold"):
+            raise RuntimeError("静态冷专家结果加回需要连续 BF16 张量及压紧合并内核")
 
         # Combine path B (fallback: older moe_cpu_engine build, or
         # final_hidden_states isn't a contiguous bf16 tensor). Scatter compact

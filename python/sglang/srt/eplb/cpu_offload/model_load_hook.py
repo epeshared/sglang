@@ -176,25 +176,50 @@ def maybe_register_mxfp4_moe_layer_before_marlin(layer) -> bool:
     _assert_expert_block_sources_agree(layer, runtime.local_rank, layer_id)
 
     # 若 create_weights 对齐填充了尾部列/行，仅截取真实逻辑维度切片后拷至 CPU。
-    gu_u8 = _to_cpu_uint8_contig(w13[:, : 2 * intermediate, : hidden_size // 2])
-    dn_u8 = _to_cpu_uint8_contig(w2[:, :hidden_size, : intermediate // 2])
-    gus_u8 = _to_cpu_uint8_contig(
-        w13_scale[:, : 2 * intermediate, : hidden_size // 32]
+    packed = (
+        w13[:, : 2 * intermediate, : hidden_size // 2],
+        w2[:, :hidden_size, : intermediate // 2],
+        w13_scale[:, : 2 * intermediate, : hidden_size // 32],
+        w2_scale[:, :hidden_size, : intermediate // 32],
     )
-    dns_u8 = _to_cpu_uint8_contig(
-        w2_scale[:, :hidden_size, : intermediate // 32]
-    )
+    offset = int(getattr(layer, "moe_ep_rank", 0)) * num_experts
+    cold_map = getattr(runtime, "static_cold_map", None)
+    partition = None
+    if cold_map is not None:
+        from sglang.srt.eplb.cpu_offload.config import skip_weight_upload
+        from sglang.srt.eplb.cpu_offload.static_cold_weights import select_experts
+
+        rank = runtime.local_rank
+        if (
+            num_experts != cold_map.experts_per_rank
+            or top_k != cold_map.topk
+            or layer.dispatcher.num_experts != cold_map.num_experts
+            or offset != rank * num_experts
+            or not 0 <= layer_id < len(cold_map.layers)
+        ):
+            raise ValueError(f"第 {layer_id} 层 rank {rank} 的权重布局与冷表不一致")
+        partition = cold_map.layers[layer_id][rank]
+        if partition.cold and skip_weight_upload():
+            raise ValueError("静态冷专家必须上传权重至 CPU")
+        cold_slots = torch.tensor(
+            [expert - offset for expert in partition.cold],
+            dtype=torch.long,
+            device=w13.device,
+        )
+        packed = tuple(select_experts(t, cold_slots) for t in packed)
+
+    gu_u8, dn_u8, gus_u8, dns_u8 = map(_to_cpu_uint8_contig, packed)
 
     spec = LayerSpec(
         layer_id=layer_id,
-        num_experts=num_experts,
+        num_experts=len(partition.cold) if partition is not None else num_experts,
         num_experts_per_tok=top_k,
         hidden_size=hidden_size,
         intermediate_size=intermediate,
         norm_topk_prob=True,
         n_group=1,
         topk_group=1,
-        expert_id_offset=int(getattr(layer, "moe_ep_rank", 0)) * num_experts,
+        expert_id_offset=0 if partition is not None else offset,
     )
     engine.register_mxfp4_layer(
         spec,
@@ -204,6 +229,14 @@ def maybe_register_mxfp4_moe_layer_before_marlin(layer) -> bool:
         down_scale=dns_u8,
         swiglu_limit=swiglu_limit,
     )
+    if partition is not None:
+        from sglang.srt.eplb.cpu_offload.static_cold_weights import compact_gpu_weights
+
+        if not engine.has_layer(layer_id):
+            raise RuntimeError(f"静态冷专家第 {layer_id} 层还未在 CPU 登记")
+        runtime.static_cold_luts[layer_id] = compact_gpu_weights(
+            layer, partition, offset, (w13, w2, w13_scale, w2_scale)
+        )
     layer._cpu_offload_preregistered = True
 
     done_count = len(engine.registered_layers())

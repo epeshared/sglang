@@ -69,7 +69,8 @@ class RunnerView:
         daemon backend — all ops are pure GPU kernels, no host callbacks,
         fully CUDA-Graph capturable.
         """
-        if not getattr(self.server_args, "enable_cpu_offload_fast_loop", False):
+        static = getattr(self.server_args, "cpu_offload_static_cold_map", None)
+        if not static and not getattr(self.server_args, "enable_cpu_offload_fast_loop", False):
             logger.info(
                 "[cuda_graph_offload] skipped: enable_cpu_offload_fast_loop not set"
             )
@@ -132,10 +133,15 @@ class RunnerView:
             # Get the RemoteMOE instance from DaemonBackend
             rm = daemon._layers.get(layer_id)
             if rm is None or not gctx.register_layer_from_daemon(
-                layer_id, rm, spec=engine.layer_spec(layer_id)
+                layer_id,
+                rm,
+                spec=engine.layer_spec(layer_id),
+                **({"cold_lut": rt.static_cold_luts[layer_id]} if static else {}),
             ):
                 raise RuntimeError(f"CPU 图 offload 层登记失败：layer={layer_id}")
             n_registered += 1
+            if static:
+                continue
 
             # 图读取设备槽位，空槽位同样能捕获并在回放前更新。
             if keep_empty:
@@ -246,11 +252,14 @@ def validate_runner(runner):
     """移植范围外的组合必须报错，避免看起来启用了 CPU、实际没有参与。"""
     args = runner.server_args
     enabled = bool(getattr(args, "enable_cpu_offload_fast_loop", False))
+    static = getattr(args, "cpu_offload_static_cold_map", None)
+    if enabled and static:
+        raise ValueError("动态热专家与静态冷专家 offload 只能启用一种")
     if getattr(args, "enable_ep_moe_heto", False) and not enabled:
         raise ValueError(
             "新版基线尚未接入旧静态 Heto 布局；本次迁移的是动态 CPU 专家路径"
         )
-    if not enabled or runner.is_draft_worker:
+    if not (enabled or static) or runner.is_draft_worker:
         return False
     from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
@@ -270,6 +279,16 @@ def validate_runner(runner):
         )
     if graphs.decode.backend not in ("full", "disabled"):
         raise ValueError("动态 CPU 专家的 decode 图捕获仅支持 full 或 disabled")
+    if static:
+        moe = get_exec().moe
+        if graphs.decode.backend != "full" or moe.moe_runner_backend != "marlin":
+            raise ValueError("静态冷专家要求 Marlin 和完整的解码 CUDA 图")
+        if moe.enable_eplb or moe.ep_num_redundant_experts or moe.init_expert_location != "trivial":
+            raise ValueError("静态冷专家要求固定的连续专家分布")
+        from sglang.srt.eplb.cpu_offload.layer_hooks import DIAG_LAYER_ERR
+
+        if DIAG_LAYER_ERR:
+            raise ValueError("静态冷专家须用单独的全量权重对照，不能开启动态专家诊断")
     quant = getattr(runner.model_config.hf_config, "quantization_config", None) or {}
     if not _is_supported_cpu_offload_quant(quant):
         raise ValueError(
@@ -336,7 +355,14 @@ def register_runner_model(runner):
     if runtime is not None:
         if getattr(runner, "startup_weight_load", None) is not None:
             raise RuntimeError("CPU 专家登记需要完整权重，请关闭启动时的权重加载重叠")
-        registered = register_model_moe_layers(runner.model, runtime)
+        if getattr(runtime, "static_cold_map", None) is not None:
+            expected = set(range(len(runtime.static_cold_map.layers)))
+            registered = set(runtime.static_cold_luts)
+            if registered != expected or set(runtime.engine.registered_layers()) != expected:
+                raise RuntimeError(f"静态冷专家权重未完整登记，缺少层 {sorted(expected - registered)}")
+            registered = len(registered)
+        else:
+            registered = register_model_moe_layers(runner.model, runtime)
         if runtime.is_active_locally() and not registered:
             raise RuntimeError("已启用 CPU 专家，但模型中没有成功登记的专家层")
     if step_trace.ENABLED:

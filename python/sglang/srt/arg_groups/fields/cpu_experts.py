@@ -11,7 +11,7 @@ from sglang.srt.arg_groups.arg_utils import A, Arg
 
 
 class CpuOffloadFields(msgspec.Struct):
-    """动态 CPU 专家参数；默认关闭。"""
+    """CPU 专家参数，默认关闭。"""
 
     _NS_PATH = "exec.moe"
     enable_ep_moe_heto: A[
@@ -29,6 +29,9 @@ class CpuOffloadFields(msgspec.Struct):
             action=argparse.BooleanOptionalAction,
         ),
     ] = False
+    cpu_offload_static_cold_map: A[
+        Optional[str], "静态冷专家 JSON 表路径，每层每卡按表把冷专家放到 CPU"
+    ] = None
     cpu_offload_decode_only: A[
         bool,
         Arg(

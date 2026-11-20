@@ -16,8 +16,8 @@ import logging
 import os
 import threading
 from collections import defaultdict
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Optional
 
 from sglang.srt.eplb.cpu_offload import trace as _trace
 from sglang.srt.eplb.cpu_offload.config import CpuOffloadConfig
@@ -25,6 +25,10 @@ from sglang.srt.eplb.cpu_offload.engine import CpuOffloadEngine
 from sglang.srt.eplb.cpu_offload.fast_loop import FastLoopScheduler
 from sglang.srt.eplb.cpu_offload.metrics import CpuOffloadMetrics
 from sglang.srt.eplb.cpu_offload.shadow_state import CpuShadowRegistry
+from sglang.srt.eplb.cpu_offload.static_cold_map import StaticColdMap, rank_shm_prefix
+
+if TYPE_CHECKING:
+    import torch
 
 logger = logging.getLogger(__name__)
 
@@ -79,18 +83,21 @@ class CpuOffloadRuntime:
     config: CpuOffloadConfig
     registry: CpuShadowRegistry
     engine: CpuOffloadEngine
-    fast_loop: FastLoopScheduler
+    fast_loop: Optional[FastLoopScheduler]
     metrics: CpuOffloadMetrics
     counter: _LocalExpertLoadCounter
     local_rank: int
+    static_cold_map: Optional[StaticColdMap] = None
+    static_cold_luts: dict[int, torch.Tensor] = field(default_factory=dict)
 
     def tick_fast_loop(self) -> bool:
         """Convenience accessor; safe to call from any thread."""
-        return self.fast_loop.tick()
+        return self.fast_loop.tick() if self.fast_loop is not None else False
 
     def reset_fast_loop_selection(self) -> None:
         """Rewind slot selection to its launch state; call on every rank at once."""
-        self.fast_loop.reset_selection_state()
+        if self.fast_loop is not None:
+            self.fast_loop.reset_selection_state()
 
     def is_active_locally(self) -> bool:
         """True iff CPU offload is enabled AND this rank participates."""
@@ -184,14 +191,23 @@ def init_cpu_offload_runtime(
     global _runtime
     if _runtime is not None:
         return _runtime
-    if not getattr(server_args, "enable_cpu_offload_fast_loop", False):
+    map_path = getattr(server_args, "cpu_offload_static_cold_map", None)
+    dynamic = getattr(server_args, "enable_cpu_offload_fast_loop", False)
+    if not (dynamic or map_path):
         return None
+    if dynamic and map_path:
+        raise ValueError("动态热专家与静态冷专家 offload 只能启用一种")
 
     with _runtime_lock:
         if _runtime is not None:
             return _runtime
 
-        config = _build_config_from_server_args(server_args)
+        cold_map = StaticColdMap.load(map_path) if map_path else None
+        if cold_map is not None and cold_map.ep_size != world_size:
+            raise ValueError(f"静态冷专家表 EP={cold_map.ep_size}，当前并行数为 {world_size}")
+        config = _build_config_from_server_args(
+            server_args, static_rank=local_rank if cold_map is not None else None
+        )
         if not config.is_active():
             logger.info(
                 "[cpu_offload] feature flag set but no active ranks; runtime stays None"
@@ -215,19 +231,20 @@ def init_cpu_offload_runtime(
         )
         counter = _LocalExpertLoadCounter(local_rank=local_rank)
 
-        local_set_fn = (
-            _build_local_expert_set_fn(model_runner)
-            if model_runner is not None
-            else (lambda rid, lid: set())
-        )
-
-        fast_loop = FastLoopScheduler(
-            config,
-            registry,
-            metrics,
-            load_snapshot_fn=counter.drain,
-            local_expert_set_fn=local_set_fn,
-        )
+        fast_loop = None
+        if cold_map is None:
+            local_set_fn = (
+                _build_local_expert_set_fn(model_runner)
+                if model_runner is not None
+                else (lambda rid, lid: set())
+            )
+            fast_loop = FastLoopScheduler(
+                config,
+                registry,
+                metrics,
+                load_snapshot_fn=counter.drain,
+                local_expert_set_fn=local_set_fn,
+            )
 
         rt = CpuOffloadRuntime(
             config=config,
@@ -237,6 +254,7 @@ def init_cpu_offload_runtime(
             metrics=metrics,
             counter=counter,
             local_rank=local_rank,
+            static_cold_map=cold_map,
         )
 
         # NOTE: we do NOT call engine.init_runtime() here. The actual
@@ -590,14 +608,21 @@ def _maybe_install_metrics_atexit(rt: CpuOffloadRuntime) -> None:
         pass
 
 
-def _build_config_from_server_args(server_args) -> CpuOffloadConfig:
+def _build_config_from_server_args(
+    server_args, *, static_rank: Optional[int] = None
+) -> CpuOffloadConfig:
     from sglang.srt.eplb.cpu_offload.config import load_cpu_offload_config
 
-    return load_cpu_offload_config(
+    config = load_cpu_offload_config(
         enable_cpu_offload_fast_loop=bool(
-            getattr(server_args, "enable_cpu_offload_fast_loop", False)
+            static_rank is not None
+            or getattr(server_args, "enable_cpu_offload_fast_loop", False)
         ),
-        cpu_active_ranks=getattr(server_args, "cpu_active_ranks", None),
+        cpu_active_ranks=(
+            [static_rank]
+            if static_rank is not None
+            else getattr(server_args, "cpu_active_ranks", None)
+        ),
         cpu_offload_rank_to_numa_map=getattr(
             server_args, "cpu_offload_rank_to_numa_map", None
         ),
@@ -633,8 +658,9 @@ def _build_config_from_server_args(server_args) -> CpuOffloadConfig:
         cpu_offload_max_tokens_per_expert=getattr(
             server_args, "cpu_offload_max_tokens_per_expert", None
         ),
-        cpu_offload_num_workers_per_numa=getattr(
-            server_args, "cpu_offload_num_workers_per_numa", None
+        cpu_offload_num_workers_per_numa=(
+            1 if static_rank is not None
+            else getattr(server_args, "cpu_offload_num_workers_per_numa", None)
         ),
         cpu_offload_reserved_cores_per_numa=getattr(
             server_args, "cpu_offload_reserved_cores_per_numa", None
@@ -651,6 +677,13 @@ def _build_config_from_server_args(server_args) -> CpuOffloadConfig:
             server_args, "cpu_offload_daemon_launcher", None
         ),
     )
+    if static_rank is not None:
+        if config.cpu_offload_backend != "daemon" or config.cpu_offload_daemon_launcher:
+            raise ValueError("静态冷专家需要预启动每卡独立的 CPU 守护进程")
+        config.cpu_offload_shm_prefix = rank_shm_prefix(
+            config.cpu_offload_shm_prefix, static_rank
+        )
+    return config
 
 
 def reset_cpu_offload_runtime_for_tests() -> None:

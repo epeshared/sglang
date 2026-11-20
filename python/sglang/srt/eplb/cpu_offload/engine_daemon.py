@@ -695,7 +695,8 @@ class DaemonBackend:
             raise RuntimeError(
                 "MXFP4 专家当前仅支持按活跃 rank 在线流式转换，不支持 CPU_OFFLOAD_DAEMON_LOADS_WEIGHTS=1"
             )
-        skip_weights = skip_weight_upload()
+        # 静态 m=0 留下提交与等待路径，守护进程只会收到 NOOP。
+        skip_weights = spec.num_experts == 0 or skip_weight_upload()
 
         local_numa = self._config.numa_for_rank(
             self._host_rank,
