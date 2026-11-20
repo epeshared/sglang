@@ -28,8 +28,14 @@ class TestStaticColdMap(unittest.TestCase):
                 {
                     "layer_id": 0,
                     "ranks": {
-                        "0": {"cold_global_experts": [1], "kept_global_experts": [0, 2, 3]},
-                        "1": {"cold_global_experts": cold, "kept_global_experts": [4, 5, 7]},
+                        "0": {
+                            "cold_global_experts": [1],
+                            "kept_global_experts": [0, 2, 3],
+                        },
+                        "1": {
+                            "cold_global_experts": cold,
+                            "kept_global_experts": [4, 5, 7],
+                        },
                     },
                 }
             ],
@@ -51,7 +57,10 @@ class TestStaticColdMap(unittest.TestCase):
     def test_invalid_ownership_and_duplicate(self):
         self.assertEqual(self.load(self.example([6])).layers[0][1].cold, (6,))
         for cold in ([2], [5], [True], [6, 6]):
-            with self.subTest(cold=cold), self.assertRaisesRegex(ValueError, "专家分配"):
+            with (
+                self.subTest(cold=cold),
+                self.assertRaisesRegex(ValueError, "专家分配"),
+            ):
                 self.load(self.example(cold))
 
     def test_gpu_and_cpu_slots_follow_their_own_order(self):
@@ -63,7 +72,9 @@ class TestStaticColdMap(unittest.TestCase):
         lut = compact_gpu_weights(layer, partition, 4, (scale,))
 
         self.assertEqual(lut.tolist(), [-1, -1, -1, -1, 1, -1, 0, -1])
-        self.assertEqual(dispatcher.local_expert_mapping.tolist(), [-1, -1, -1, -1, -1, 1, -1, 0])
+        self.assertEqual(
+            dispatcher.local_expert_mapping.tolist(), [-1, -1, -1, -1, -1, 1, -1, 0]
+        )
         self.assertEqual(scale.data.view(torch.uint8).tolist(), [[6, 7], [2, 3]])
 
     def test_zero_cold_keeps_existing_weights(self):
@@ -71,7 +82,9 @@ class TestStaticColdMap(unittest.TestCase):
         layer = SimpleNamespace(dispatcher=dispatcher)
         weights = torch.nn.Parameter(torch.ones(4, 2), requires_grad=False)
         before = weights.data_ptr()
-        lut = compact_gpu_weights(layer, ExpertPartition((), (4, 5, 6, 7)), 4, (weights,))
+        lut = compact_gpu_weights(
+            layer, ExpertPartition((), (4, 5, 6, 7)), 4, (weights,)
+        )
         self.assertIsNone(dispatcher.local_expert_mapping)
         self.assertEqual(lut.tolist(), [-1] * 8)
         self.assertEqual(weights.data_ptr(), before)

@@ -969,9 +969,9 @@ class CudaGraphOffloadContext:
             else None
         )
         if is_static:
-            if (
-                hidden_states.dtype != torch.bfloat16
-                or hidden_states.shape != (num_tokens, self.hidden_size)
+            if hidden_states.dtype != torch.bfloat16 or hidden_states.shape != (
+                num_tokens,
+                self.hidden_size,
             ):
                 raise ValueError("静态冷专家需要与图缓冲宽度一致的 BF16 隐藏状态")
             hidden_states = hidden_states.contiguous()

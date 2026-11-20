@@ -31,8 +31,12 @@ def compact_gpu_weights(
             raise ValueError("当前静态冷专家仅支持无偏置的 MXFP4 专家")
 
     gpu_lut = torch.full_like(cold_lut, -1)
-    gpu_lut[kept_ids] = torch.arange(len(partition.kept), dtype=torch.int32, device=device)
+    gpu_lut[kept_ids] = torch.arange(
+        len(partition.kept), dtype=torch.int32, device=device
+    )
     layer.dispatcher.local_expert_mapping = gpu_lut
     cold_ids = torch.tensor(partition.cold, dtype=torch.long, device=device)
-    cold_lut[cold_ids] = torch.arange(len(partition.cold), dtype=torch.int32, device=device)
+    cold_lut[cold_ids] = torch.arange(
+        len(partition.cold), dtype=torch.int32, device=device
+    )
     return cold_lut

@@ -52,7 +52,11 @@ class StaticColdMap:
         layers = {}
         for row in rows:
             layer_id = row.get("layer_id") if isinstance(row, dict) else None
-            if type(layer_id) is not int or not 0 <= layer_id < n_layers or layer_id in layers:
+            if (
+                type(layer_id) is not int
+                or not 0 <= layer_id < n_layers
+                or layer_id in layers
+            ):
                 raise ValueError(f"静态冷专家表出现非法或重复层号 {layer_id}")
             ranks = row.get("ranks")
             if not isinstance(ranks, dict) or set(ranks) != {str(i) for i in range(ep)}:
@@ -61,7 +65,9 @@ class StaticColdMap:
             for rank in range(ep):
                 entry = ranks[str(rank)]
                 if not isinstance(entry, dict):
-                    raise ValueError(f"静态冷专家表第 {layer_id} 层 rank {rank} 格式错误")
+                    raise ValueError(
+                        f"静态冷专家表第 {layer_id} 层 rank {rank} 格式错误"
+                    )
                 cold = entry.get("cold_global_experts")
                 kept = entry.get("kept_global_experts")
                 if not (
@@ -72,7 +78,9 @@ class StaticColdMap:
                     and all(type(x) is int for x in cold + kept)
                     and set(cold + kept) == set(range(rank * local, (rank + 1) * local))
                 ):
-                    raise ValueError(f"静态冷专家表第 {layer_id} 层 rank {rank} 的专家分配错误")
+                    raise ValueError(
+                        f"静态冷专家表第 {layer_id} 层 rank {rank} 的专家分配错误"
+                    )
                 partitions.append(ExpertPartition(tuple(cold), tuple(kept)))
             layers[layer_id] = tuple(partitions)
         return cls(n, topk, ep, tuple(layers[i] for i in range(n_layers)))

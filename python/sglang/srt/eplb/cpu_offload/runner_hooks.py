@@ -70,7 +70,9 @@ class RunnerView:
         fully CUDA-Graph capturable.
         """
         static = getattr(self.server_args, "cpu_offload_static_cold_map", None)
-        if not static and not getattr(self.server_args, "enable_cpu_offload_fast_loop", False):
+        if not static and not getattr(
+            self.server_args, "enable_cpu_offload_fast_loop", False
+        ):
             logger.info(
                 "[cuda_graph_offload] skipped: enable_cpu_offload_fast_loop not set"
             )
@@ -283,7 +285,11 @@ def validate_runner(runner):
         moe = get_exec().moe
         if graphs.decode.backend != "full" or moe.moe_runner_backend != "marlin":
             raise ValueError("静态冷专家要求 Marlin 和完整的解码 CUDA 图")
-        if moe.enable_eplb or moe.ep_num_redundant_experts or moe.init_expert_location != "trivial":
+        if (
+            moe.enable_eplb
+            or moe.ep_num_redundant_experts
+            or moe.init_expert_location != "trivial"
+        ):
             raise ValueError("静态冷专家要求固定的连续专家分布")
         from sglang.srt.eplb.cpu_offload.layer_hooks import DIAG_LAYER_ERR
 
@@ -358,8 +364,13 @@ def register_runner_model(runner):
         if getattr(runtime, "static_cold_map", None) is not None:
             expected = set(range(len(runtime.static_cold_map.layers)))
             registered = set(runtime.static_cold_luts)
-            if registered != expected or set(runtime.engine.registered_layers()) != expected:
-                raise RuntimeError(f"静态冷专家权重未完整登记，缺少层 {sorted(expected - registered)}")
+            if (
+                registered != expected
+                or set(runtime.engine.registered_layers()) != expected
+            ):
+                raise RuntimeError(
+                    f"静态冷专家权重未完整登记，缺少层 {sorted(expected - registered)}"
+                )
             registered = len(registered)
         else:
             registered = register_model_moe_layers(runner.model, runtime)

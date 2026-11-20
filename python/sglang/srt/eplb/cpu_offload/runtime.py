@@ -204,7 +204,9 @@ def init_cpu_offload_runtime(
 
         cold_map = StaticColdMap.load(map_path) if map_path else None
         if cold_map is not None and cold_map.ep_size != world_size:
-            raise ValueError(f"静态冷专家表 EP={cold_map.ep_size}，当前并行数为 {world_size}")
+            raise ValueError(
+                f"静态冷专家表 EP={cold_map.ep_size}，当前并行数为 {world_size}"
+            )
         config = _build_config_from_server_args(
             server_args, static_rank=local_rank if cold_map is not None else None
         )
@@ -659,7 +661,8 @@ def _build_config_from_server_args(
             server_args, "cpu_offload_max_tokens_per_expert", None
         ),
         cpu_offload_num_workers_per_numa=(
-            1 if static_rank is not None
+            1
+            if static_rank is not None
             else getattr(server_args, "cpu_offload_num_workers_per_numa", None)
         ),
         cpu_offload_reserved_cores_per_numa=getattr(
