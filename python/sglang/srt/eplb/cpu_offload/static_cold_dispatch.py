@@ -33,13 +33,18 @@ def begin_static_cold(runtime, layer_id, hidden, ids, weights, capturing):
     if hidden.shape[0] > gctx.max_tokens:
         if capturing:
             raise ValueError("静态冷专家的解码批量超出了图缓冲容量")
-        # GPU 先算整批热专家。合并时逐块走相同的 CUDA 提交和等待。
+        # 提前把第 0 块提交到副流，与整批 GPU 热专家并行计算；
         # GPU 侧的专家映射已屏蔽冷专家，可直接保留原路由。
+        first_rows = slice(0, gctx.max_tokens)
+        first_chunk = _enqueue(
+            gctx, layer_id, hidden[first_rows], ids[first_rows], weights[first_rows], lo, hi
+        )
         return {
             "static_cold": True,
             "gctx": gctx,
             "layer_id": layer_id,
             "masked_topk_ids": ids,
+            "first_chunk": first_chunk,
             "prefill_batches": (hidden, ids, weights, lo, hi),
         }
     context = _enqueue(gctx, layer_id, hidden, ids, weights, lo, hi)
@@ -53,6 +58,20 @@ def _check_wait(gctx, layer_id):
         raise RuntimeError(f"静态冷专家等待失败，layer={layer_id}，状态={status}")
 
 
+def _check_prefill_waits(gctx, layer_id):
+    fail_counter = getattr(gctx, "_combine_fail_counter", None)
+    if fail_counter is not None:
+        fails = int(fail_counter.item())
+        checked = int(getattr(gctx, "_static_checked_fails", 0))
+        if fails != checked:
+            gctx._static_checked_fails = fails
+            raise RuntimeError(
+                f"静态冷专家预填充分块等待失败，layer={layer_id}，新增失败={fails - checked}"
+            )
+        return
+    _check_wait(gctx, layer_id)
+
+
 def commit_static_cold(context, output):
     gctx = context["gctx"]
     layer_id = context["layer_id"]
@@ -64,9 +83,13 @@ def commit_static_cold(context, output):
         return output
 
     hidden, ids, weights, lo, hi = batches
-    for start in range(0, hidden.shape[0], gctx.max_tokens):
+    first_rows = slice(0, gctx.max_tokens)
+    gctx.commit_offload(context["first_chunk"], output[first_rows])
+    # 每块 commit_offload 内部已将副流 join 回主流并在主流完成 scatter-add，
+    # 下一块的 _enqueue 排在主流其后，因此无需在块间做主机同步；整层末尾核对一次失败计数。
+    for start in range(gctx.max_tokens, hidden.shape[0], gctx.max_tokens):
         rows = slice(start, start + gctx.max_tokens)
         chunk = _enqueue(gctx, layer_id, hidden[rows], ids[rows], weights[rows], lo, hi)
         gctx.commit_offload(chunk, output[rows])
-        _check_wait(gctx, layer_id)
+    _check_prefill_waits(gctx, layer_id)
     return output

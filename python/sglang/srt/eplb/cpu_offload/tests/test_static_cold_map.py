@@ -88,3 +88,94 @@ class TestStaticColdMap(unittest.TestCase):
         self.assertIsNone(dispatcher.local_expert_mapping)
         self.assertEqual(lut.tolist(), [-1] * 8)
         self.assertEqual(weights.data_ptr(), before)
+
+    def test_prefill_overlaps_first_chunk_and_checks_fail_once(self):
+        from unittest.mock import patch
+
+        from sglang.srt.eplb.cpu_offload.static_cold_dispatch import (
+            begin_static_cold,
+            commit_static_cold,
+        )
+
+        events = []
+
+        class _FakeCounter:
+            def __init__(self, value=0):
+                self.value = value
+                self.reads = 0
+
+            def item(self):
+                self.reads += 1
+                return self.value
+
+        class _FakeGctx:
+            def __init__(self, fail_on_chunk=None):
+                self.initialized = True
+                self._static_cold_luts = {0: True}
+                self.max_tokens = 4
+                self._combine_fail_counter = _FakeCounter(0)
+                self._status_buf = _FakeCounter(0)
+                self.fail_on_chunk = fail_on_chunk
+                self.chunk_idx = 0
+
+            def begin_offload(self, layer_id, hidden, ids, weights, *a, **kw):
+                idx = self.chunk_idx
+                self.chunk_idx += 1
+                events.append(("begin", idx, hidden.shape[0]))
+                return {"chunk": idx, "layer_id": layer_id}
+
+            def commit_offload(self, ctx, out):
+                events.append(("commit", ctx["chunk"], out.shape[0]))
+                if self.fail_on_chunk == ctx["chunk"]:
+                    self._combine_fail_counter.value += 1
+                out.add_(ctx["chunk"] + 1)
+                return out
+
+        rt = SimpleNamespace(
+            static_cold_map=SimpleNamespace(experts_per_rank=4), local_rank=0
+        )
+        hidden = torch.zeros(10, 2)
+        ids = torch.zeros(10, 2, dtype=torch.int32)
+        weights = torch.ones(10, 2)
+        out = torch.zeros(10, 2)
+
+        gctx = _FakeGctx()
+        with (
+            patch(
+                "sglang.srt.eplb.cpu_offload.static_cold_dispatch.get_cuda_graph_offload_ctx",
+                return_value=gctx,
+            ),
+            patch("torch.cuda.current_stream", return_value=SimpleNamespace(cuda_stream=0)),
+        ):
+            ctx = begin_static_cold(rt, 0, hidden, ids, weights, capturing=False)
+            # 第 0 块在 begin 阶段已提前提交，与 GPU 热专家重叠
+            self.assertEqual(events, [("begin", 0, 4)])
+            self.assertIs(ctx["masked_topk_ids"], ids)
+            commit_static_cold(ctx, out)
+            self.assertEqual(
+                events,
+                [
+                    ("begin", 0, 4),
+                    ("commit", 0, 4),
+                    ("begin", 1, 4),
+                    ("commit", 1, 4),
+                    ("begin", 2, 2),
+                    ("commit", 2, 2),
+                ],
+            )
+            # 整层只做 1 次主机同步检查
+            self.assertEqual(gctx._combine_fail_counter.reads, 1)
+            self.assertEqual(out[:, 0].tolist(), [1, 1, 1, 1, 2, 2, 2, 2, 3, 3])
+
+            # 中间块失败也必须被末尾检查捕获
+            bad_gctx = _FakeGctx(fail_on_chunk=1)
+        with (
+            patch(
+                "sglang.srt.eplb.cpu_offload.static_cold_dispatch.get_cuda_graph_offload_ctx",
+                return_value=bad_gctx,
+            ),
+            patch("torch.cuda.current_stream", return_value=SimpleNamespace(cuda_stream=0)),
+        ):
+            bad_ctx = begin_static_cold(rt, 0, hidden, ids, weights, capturing=False)
+            with self.assertRaisesRegex(RuntimeError, "预填充分块等待失败"):
+                commit_static_cold(bad_ctx, torch.zeros(10, 2))
