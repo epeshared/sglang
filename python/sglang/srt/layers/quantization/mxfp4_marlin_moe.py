@@ -28,8 +28,10 @@ def _supports_mxfp4_marlin_sm() -> bool:
     return bool(_is_sm89_or_sm90() or get_platform().is_sm120)
 
 
-def build_marlin_moe_quant_info(layer: Module) -> MarlinMoeQuantInfo:
-    """给各类 MXFP4 专家层提供同一份 Marlin 权重参数。
+def build_marlin_moe_quant_info(
+    layer: Module, weight_bits: int = 4
+) -> MarlinMoeQuantInfo:
+    """给各类 MXFP4／MXFP8 专家层提供同一份 Marlin 权重参数。
 
     StandardDispatcher 已把路由 ID 转换为本地编号。Marlin 用权重的
     本地专家数分桶，同时保留映射对象，让内核按专家并行规则屏蔽 `-1`。
@@ -42,7 +44,7 @@ def build_marlin_moe_quant_info(layer: Module) -> MarlinMoeQuantInfo:
         w2_scales=layer.w2_weight_scale,
         w13_g_idx_sort_indices=None,
         w2_g_idx_sort_indices=None,
-        weight_bits=4,
+        weight_bits=weight_bits,
         is_k_full=True,
         w13_bias=getattr(layer, "w13_weight_bias", None),
         w2_bias=getattr(layer, "w2_weight_bias", None),
