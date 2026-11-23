@@ -28,7 +28,7 @@ def compact_gpu_weights(
     for name in ("w13_weight_bias", "w13_bias", "w2_weight_bias", "w2_bias"):
         bias = getattr(layer, name, None)
         if bias is not None:
-            raise ValueError("当前静态冷专家仅支持无偏置的 MXFP4 专家")
+            raise ValueError("当前静态冷专家仅支持无偏置的专家")
 
     gpu_lut = torch.full_like(cold_lut, -1)
     gpu_lut[kept_ids] = torch.arange(

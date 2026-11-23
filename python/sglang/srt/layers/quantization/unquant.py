@@ -1347,6 +1347,13 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if get_exec().moe.cpu_offload_static_cold_map:
+            from sglang.srt.eplb.cpu_offload.static_cold_bf16 import (
+                maybe_offload_bf16_static_cold,
+            )
+
+            # Before any repack below: the CPU copy needs the checkpoint layout.
+            maybe_offload_bf16_static_cold(layer)
         _should_use_aiter_moe = (
             _use_aiter
             and not _skip_aiter_unquant

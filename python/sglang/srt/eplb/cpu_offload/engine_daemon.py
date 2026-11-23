@@ -676,9 +676,48 @@ class DaemonBackend:
         swiglu_limit: float = float("inf"),
     ) -> None:
         """流式上传单层本地 MXFP4 专家至守护进程并就地融合转换为逐通道 INT8（含 swiglu_limit）。"""
+        self._register_streamed_layer(
+            spec,
+            kind="MXFP4",
+            upload=lambda rm: rm.set_mxfp4_weights(
+                gate_up_packed,
+                down_packed,
+                gate_up_scale,
+                down_scale,
+                swiglu_limit,
+                tp_size=1,
+                tp_rank=0,
+            ),
+        )
+        logger.debug(
+            "[cpu_offload][daemon] registered mxfp4 layer=%d E=%d K=%d H=%d I=%d swiglu_limit=%s",
+            spec.layer_id,
+            spec.num_experts,
+            spec.num_experts_per_tok,
+            spec.hidden_size,
+            spec.intermediate_size,
+            swiglu_limit,
+        )
+
+    def register_bf16_layer(
+        self,
+        spec: LayerSpec,
+        *,
+        gate_up: torch.Tensor,
+        down: torch.Tensor,
+        swiglu_limit: float,
+    ) -> None:
+        """Stream one layer of raw BF16 experts ([E, 2I, H] and [E, H, I]) to the daemon."""
+        self._register_streamed_layer(
+            spec,
+            kind="BF16",
+            upload=lambda rm: rm.set_bf16_weights(gate_up, down, swiglu_limit),
+        )
+
+    def _register_streamed_layer(self, spec: LayerSpec, *, kind: str, upload) -> None:
         if not self._initialized:
             raise RuntimeError(
-                "DaemonBackend: init_runtime() must be called before register_mxfp4_layer()"
+                f"DaemonBackend: init_runtime() must be called before registering {kind} layers"
             )
         if self._slot_id < 0:
             return
@@ -693,7 +732,7 @@ class DaemonBackend:
 
         if daemon_loads_weights_from_disk():
             raise RuntimeError(
-                "MXFP4 专家当前仅支持按活跃 rank 在线流式转换，不支持 CPU_OFFLOAD_DAEMON_LOADS_WEIGHTS=1"
+                f"{kind} 专家当前仅支持按活跃 rank 在线流式上传，不支持 CPU_OFFLOAD_DAEMON_LOADS_WEIGHTS=1"
             )
         # 静态 m=0 留下提交与等待路径，守护进程只会收到 NOOP。
         skip_weights = spec.num_experts == 0 or skip_weight_upload()
@@ -712,7 +751,7 @@ class DaemonBackend:
         # with no weights uploaded the daemon can serve several ranks.
         if len(active) > 1 and not skip_weights:
             raise RuntimeError(
-                "同一 CPU 守护进程不能共享不同 rank 的局部 MXFP4 专家权重；"
+                f"同一 CPU 守护进程不能共享不同 rank 的局部 {kind} 专家权重；"
                 "请确保每个 NUMA 守护进程最多绑定一个活跃 CPU rank"
             )
 
@@ -729,15 +768,7 @@ class DaemonBackend:
             shm_prefix=self._config.cpu_offload_shm_prefix,
         )
         if not skip_weights:
-            rm.set_mxfp4_weights(
-                gate_up_packed,
-                down_packed,
-                gate_up_scale,
-                down_scale,
-                swiglu_limit,
-                tp_size=1,
-                tp_rank=0,
-            )
+            upload(rm)
         else:
             # An empty slot only ever submits NOOP requests, which the daemon
             # serves without reading weights; let launch_submit's guard pass.
@@ -746,17 +777,8 @@ class DaemonBackend:
 
         self._layers[spec.layer_id] = rm
         self._layer_specs[spec.layer_id] = spec
-        # MXFP4 流式协议在应答前已由守护进程完成转换并解除映射，无需在 Python 进程常驻保留副本。
+        # The streamed protocols are acknowledged only after the daemon owns a converted copy.
         self._weight_retain.pop(spec.layer_id, None)
-        logger.debug(
-            "[cpu_offload][daemon] registered mxfp4 layer=%d E=%d K=%d H=%d I=%d swiglu_limit=%s",
-            spec.layer_id,
-            spec.num_experts,
-            spec.num_experts_per_tok,
-            spec.hidden_size,
-            spec.intermediate_size,
-            swiglu_limit,
-        )
 
     # ------------------------------------------------------------------
     # Hot path

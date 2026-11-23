@@ -353,6 +353,24 @@ class CpuOffloadEngine:
         )
         self._layer_specs[spec.layer_id] = spec
 
+    def register_bf16_layer(
+        self,
+        spec: LayerSpec,
+        *,
+        gate_up: torch.Tensor,
+        down: torch.Tensor,
+        swiglu_limit: float,
+    ) -> None:
+        """Stream one layer of raw BF16 experts to the daemon (weight protocol v2)."""
+        if self._daemon is None:
+            raise RuntimeError(
+                "CpuOffloadEngine.register_bf16_layer requires the daemon backend"
+            )
+        self._daemon.register_bf16_layer(
+            spec, gate_up=gate_up, down=down, swiglu_limit=swiglu_limit
+        )
+        self._layer_specs[spec.layer_id] = spec
+
     # ------------------------------------------------------------------
     # Pinned IO buffers (one per layer; reused every step)
     # ------------------------------------------------------------------

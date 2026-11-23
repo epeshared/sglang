@@ -46,7 +46,7 @@ def begin_layer(layer, hidden_states, topk_output, *, site="moe.fused"):
         layer_id=layer.layer_id,
         hidden_states=hidden_states,
         topk_ids=topk_output.topk_ids,
-        topk_weights=topk_output.topk_weights,
+        topk_weights=_cpu_routing_weights(layer, topk_output.topk_weights),
     )
     if context is None:
         if MOE_TRACE:
@@ -55,6 +55,17 @@ def begin_layer(layer, hidden_states, topk_output, *, site="moe.fused"):
     if MOE_TRACE:
         trace.hit(site + ".begin_armed")
     return context, topk_output._replace(topk_ids=context["masked_topk_ids"]), step
+
+
+def _cpu_routing_weights(layer, topk_weights):
+    """Fold routed_scaling_factor in when the GPU runner applies it inside the kernel.
+
+    The CPU result is added after combine, so it must carry the same factor.
+    """
+    factor = layer.moe_runner_config.routed_scaling_factor
+    if factor is None or factor == 1.0 or layer.should_fuse_routed_scaling_factor_in_topk:
+        return topk_weights
+    return topk_weights * factor
 
 
 def dispatch_done(step, dispatch_output):

@@ -35,8 +35,32 @@ def same_input_reference(layer, dispatch_output, topk_output, masked):
         return masked, (ids >= 0).any(dim=-1)
     lookup = reference.dispatcher.local_expert_mapping
     ids = _map_topk_ids_to_local_experts(topk_output.topk_ids, lookup)
+    if getattr(reference, "bf16", False):
+        from sglang.srt.eplb.cpu_offload.layer_hooks import _cpu_routing_weights
+
+        weights = _cpu_routing_weights(layer, topk_output.topk_weights)
+        cold = bf16_cold_experts(
+            dispatch_output.hidden_states, reference, ids, weights
+        )
+        return masked + cold[..., : masked.size(-1)], (ids >= 0).any(dim=-1)
     cold_dispatch = dispatch_output._replace(
         topk_output=topk_output._replace(topk_ids=ids)
     )
     cold = layer.quant_method.apply(reference, cold_dispatch).hidden_states
     return masked + cold[..., : masked.size(-1)], (ids >= 0).any(dim=-1)
+
+
+def bf16_cold_experts(hidden, reference, ids, weights):
+    """Dense per-expert BF16 SwiGLU over every row, so CUDA graph capture stays static."""
+    import torch
+    import torch.nn.functional as F
+
+    limit = reference.swiglu_limit
+    out = torch.zeros(hidden.shape, dtype=torch.float32, device=hidden.device)
+    for expert in range(reference.gate_up.shape[0]):
+        # A row routes to each expert at most once, so the sum picks its weight or 0.
+        row_weight = torch.where(ids == expert, weights.float(), 0.0).sum(-1)
+        gate, up = F.linear(hidden, reference.gate_up[expert]).float().chunk(2, -1)
+        act = (F.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)).to(hidden.dtype)
+        out += F.linear(act, reference.down[expert]).float() * row_weight[:, None]
+    return out.to(hidden.dtype)

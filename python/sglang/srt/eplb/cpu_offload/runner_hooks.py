@@ -281,23 +281,40 @@ def validate_runner(runner):
         )
     if graphs.decode.backend not in ("full", "disabled"):
         raise ValueError("动态 CPU 专家的 decode 图捕获仅支持 full 或 disabled")
+    quant = getattr(runner.model_config.hf_config, "quantization_config", None) or {}
+    raw_bf16 = not quant
     if static:
         moe = get_exec().moe
-        if graphs.decode.backend != "full" or moe.moe_runner_backend != "marlin":
-            raise ValueError("静态冷专家要求 Marlin 和完整的解码 CUDA 图")
+        backend = "triton" if raw_bf16 else "marlin"
+        if graphs.decode.backend != "full" or moe.moe_runner_backend != backend:
+            raise ValueError(
+                f"静态冷专家要求 --moe-runner-backend {backend} 和完整的解码 CUDA 图"
+            )
         if (
             moe.enable_eplb
             or moe.ep_num_redundant_experts
             or moe.init_expert_location != "trivial"
         ):
             raise ValueError("静态冷专家要求固定的连续专家分布")
-    quant = getattr(runner.model_config.hf_config, "quantization_config", None) or {}
+        if raw_bf16:
+            _validate_bf16_static_cold_transport()
+            return True
     if not _is_supported_cpu_offload_quant(quant):
         raise ValueError(
             "动态 CPU 专家当前仅支持 128×128 分块 FP8 或 E8M0 分块 MXFP4 专家权重；"
-            f"当前 quantization_config={quant!r} 未接入（Hy4 BF16 仍需单独适配）"
+            f"当前 quantization_config={quant!r} 未接入（Hy4 BF16 只接了静态冷专家）"
         )
     return True
+
+
+def _validate_bf16_static_cold_transport() -> None:
+    """The daemon rejects int8 activations for raw BF16 layers (error -40)."""
+    if os.environ.get("CPU_OFFLOAD_GPU_QUANT", "1") not in ("0", "false", "no", ""):
+        raise ValueError("BF16 静态冷专家要求 CPU_OFFLOAD_GPU_QUANT=0，CPU 端只收 BF16 激活")
+    from sglang.srt.eplb.cpu_offload.cuda_graph_offload import _env_bool
+
+    if _env_bool("CPU_OFFLOAD_DIRECT_IN", False):
+        raise ValueError("BF16 静态冷专家不支持 CPU_OFFLOAD_DIRECT_IN，直写只传 int8 激活")
 
 
 def _is_supported_cpu_offload_quant(quant: dict) -> bool:
