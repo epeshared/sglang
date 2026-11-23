@@ -12,6 +12,7 @@ adds:
 """
 
 import logging
+from contextlib import nullcontext
 from copy import copy
 from typing import Iterable, Optional, Tuple
 
@@ -37,6 +38,8 @@ from sglang.srt.configs.hy_v4_flash import (
     HYV4FlashTextConfig,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.engram import EngramHasher
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
@@ -61,6 +64,11 @@ from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
     MultimodalDataItem,
     MultimodalInputs,
+)
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
@@ -1387,14 +1395,21 @@ class HYV4FlashModel(nn.Module):
             layer_hashes = None
             if i in self.engram_index:
                 layer_hashes = hashes[:, self.engram_index[i]]
-            hidden_states, pending = layer(
-                positions,
-                hidden_states,
-                forward_batch,
-                zero_allocator,
-                layer_hashes,
-                pending,
+            # torch dynamo does not support graph breaks in a context manager.
+            ctx = (
+                nullcontext()
+                if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+                else get_global_expert_distribution_recorder().with_current_layer(i)
             )
+            with ctx:
+                hidden_states, pending = layer(
+                    positions,
+                    hidden_states,
+                    forward_batch,
+                    zero_allocator,
+                    layer_hashes,
+                    pending,
+                )
         hidden_states = HYV4FlashDecoderLayer._finish_post(hidden_states, pending)
         return self.hc_head(hidden_states, self.norm)
 
@@ -1412,6 +1427,15 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         return "Hy4-Flash shared experts run on the full hidden, routed on a latent."
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        text_config = getattr(config, "text_config", config)
+        return ModelConfigForExpertLocation(
+            num_layers=text_config.num_hidden_layers,
+            num_logical_experts=text_config.n_routed_experts,
+            num_groups=text_config.n_group,
+        )
 
     def __init__(self, config, quant_config=None, prefix=""):
         super().__init__()
