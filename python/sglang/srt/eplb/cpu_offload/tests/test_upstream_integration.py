@@ -72,6 +72,9 @@ class TestNativeMoeIntegration(unittest.TestCase):
             dispatcher = Dispatcher()
             reduce_results = True
             moe_tp_size = 2
+            _timing_hot_mask_mode = "off"
+            moe_runner_config = SimpleNamespace(routed_scaling_factor=None)
+            should_fuse_routed_scaling_factor_in_topk = False
 
             def _dispatch_with_pre_quant(self, hidden, selected, pre_quant):
                 events.append("GPU分发")
