@@ -364,6 +364,12 @@ def prepare_runner(runner):
     )
 
 
+def _model_moe_layer_ids(model) -> set[int]:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+    return {m.layer_id for m in model.modules() if isinstance(m, FusedMoE)}
+
+
 def register_runner_model(runner):
     if runner.is_draft_worker:
         return
@@ -375,7 +381,8 @@ def register_runner_model(runner):
         if getattr(runner, "startup_weight_load", None) is not None:
             raise RuntimeError("CPU 专家登记需要完整权重，请关闭启动时的权重加载重叠")
         if getattr(runtime, "static_cold_map", None) is not None:
-            expected = set(range(len(runtime.static_cold_map.layers)))
+            # Dense layers keep a map row (layer ids are contiguous) but have no experts.
+            expected = _model_moe_layer_ids(runner.model)
             registered = set(runtime.static_cold_luts)
             if (
                 registered != expected

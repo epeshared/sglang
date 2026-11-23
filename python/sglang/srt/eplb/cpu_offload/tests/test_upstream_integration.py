@@ -339,6 +339,31 @@ class TestRunnerGuards(unittest.TestCase):
         ):
             runner_hooks.register_runner_model(self.runner)
 
+    def test_static_cold_completeness_ignores_dense_layers(self):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        moe = FusedMoE.__new__(FusedMoE)
+        torch.nn.Module.__init__(moe)
+        moe.layer_id = 1
+        self.runner.model = torch.nn.Sequential(torch.nn.Linear(2, 2), moe)
+
+        def runtime(luts):
+            return SimpleNamespace(
+                static_cold_map=SimpleNamespace(layers=((), ())),
+                static_cold_luts=dict.fromkeys(luts),
+                engine=SimpleNamespace(registered_layers=lambda: luts),
+                is_active_locally=lambda: True,
+            )
+
+        target = "sglang.srt.eplb.cpu_offload.get_cpu_offload_runtime"
+        with patch(target, return_value=runtime([1])):
+            runner_hooks.register_runner_model(self.runner)
+        with (
+            patch(target, return_value=runtime([])),
+            self.assertRaisesRegex(RuntimeError, r"缺少层 \[1\]"),
+        ):
+            runner_hooks.register_runner_model(self.runner)
+
     def test_graph_buffers_follow_the_resolved_capture_buckets(self):
         self.graphs.decode.bs = [1, 256, 1024]
         self.assertEqual(runner_hooks.decode_graph_capacity(), 1024)
