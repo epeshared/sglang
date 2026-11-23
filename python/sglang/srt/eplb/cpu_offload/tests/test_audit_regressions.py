@@ -311,6 +311,8 @@ class RealGraphBackendTests(unittest.TestCase):
         namespace = {
             "torch": NS(cuda=NS(CUDAGraph=lambda: object())),
             "graph_pool_capture_scope": nullcontext,
+            # Upstream capture_one asks Foundry first; disabled means native capture.
+            "get_foundry_adapter": lambda: NS(enabled=False),
         }
         exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
         backend = NS(
