@@ -137,6 +137,11 @@ def maybe_offload_bf16_static_cold(layer) -> bool:
                 swiglu_limit=float(limit),
                 dispatcher=SimpleNamespace(local_expert_mapping=lookup),
             )
+    del cold_w13, cold_w2
+    # The allocator would otherwise split the freed full-size blocks for later
+    # layers' compacted copies, so the pruned experts' memory is never returned.
+    torch.cuda.empty_cache()
+    _log_device_memory(layer_id, rank, "after_release")
     layer._cpu_offload_preregistered = True
     logger.info(
         "[cpu_offload] layer %d: %d BF16 cold experts on CPU, %d kept on GPU",
