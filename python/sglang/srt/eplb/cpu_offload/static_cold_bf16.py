@@ -4,11 +4,28 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from types import SimpleNamespace
 
 import torch
 
 logger = logging.getLogger(__name__)
+
+# Diagnostic: log this device's allocated/reserved bytes around the GPU compaction.
+_DIAG_MEM = os.environ.get("CPU_OFFLOAD_DIAG_MEM", "0") == "1"
+
+
+def _log_device_memory(layer_id: int, rank: int, stage: str) -> None:
+    if not _DIAG_MEM or rank != 0:
+        return
+    gib = 1 << 30
+    logger.info(
+        "cpu offload diag mem: layer=%d stage=%s allocated=%.3f GiB reserved=%.3f GiB",
+        layer_id,
+        stage,
+        torch.cuda.memory_allocated() / gib,
+        torch.cuda.memory_reserved() / gib,
+    )
 
 
 def maybe_offload_bf16_static_cold(layer) -> bool:
@@ -102,7 +119,9 @@ def maybe_offload_bf16_static_cold(layer) -> bool:
     )
     if not engine.has_layer(layer_id):
         raise RuntimeError(f"静态冷专家第 {layer_id} 层还未在 CPU 登记")
+    _log_device_memory(layer_id, rank, "before_compact")
     lookup = compact_gpu_weights(layer, partition, offset, (w13, w2))
+    _log_device_memory(layer_id, rank, "after_compact")
     runtime.static_cold_luts[layer_id] = lookup
 
     from sglang.srt.eplb.cpu_offload.layer_hooks import DIAG_LAYER_ERR
