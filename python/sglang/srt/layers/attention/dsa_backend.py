@@ -122,6 +122,11 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     trtllm_padded_heads,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
+from sglang.srt.layers.attention.graph_variants import (
+    DSA_DENSE,
+    AttentionGraphVariants,
+    SeqLenBucketGraphVariants,
+)
 from sglang.srt.layers.cp.utils import (
     cp_live_store_rows,
     cp_local_rope_positions,
@@ -1369,6 +1374,20 @@ class DeepseekSparseAttnBackend(
             _to_2d_context_lens(cache_seqlens_int32, batch_size)
         )
 
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ) -> Optional[AttentionGraphVariants]:
+        if not self.triton_sink_sm89:
+            return None
+        # Only the dense graph is captured, so it must serve every reachable length.
+        if self.max_context_len > self.dsa_index_topk:
+            raise ValueError(
+                "SM89 Triton sink decode graphs need --context-length <= "
+                f"index_topk={self.dsa_index_topk}; got {self.max_context_len}. "
+                "The DeepGEMM indexer does not support this architecture."
+            )
+        return SeqLenBucketGraphVariants(graph_limits=(), fallback_label=DSA_DENSE)
+
     def _dcp_local_ctx_lens(self, ctx_lens: torch.Tensor) -> torch.Tensor:
         if not self.dsa_shards_index_k:
             return ctx_lens
@@ -1381,6 +1400,9 @@ class DeepseekSparseAttnBackend(
         metadata: DSAMetadata,
         seqlens_32_2d: torch.Tensor,
     ) -> None:
+        # SM89 sink graphs only capture the dense (k-only) variant, which reads no schedule.
+        if self.triton_sink_sm89:
+            return
         new_schedule = resolve_paged_mqa_logits_metadata_fn()(
             seqlens_32_2d, 64, resolve_num_sms()
         )
@@ -2291,9 +2313,10 @@ class DeepseekSparseAttnBackend(
             paged_mqa_ctx_lens_2d = self._build_paged_mqa_schedule_2d_ctx_lens(
                 forward_mode, cache_seqlens_int32, seqlens_expanded, bs
             )
-            paged_mqa_schedule_metadata = resolve_paged_mqa_logits_metadata_fn()(
-                paged_mqa_ctx_lens_2d, 64, resolve_num_sms()
-            )
+            if not self.triton_sink_sm89:
+                paged_mqa_schedule_metadata = resolve_paged_mqa_logits_metadata_fn()(
+                    paged_mqa_ctx_lens_2d, 64, resolve_num_sms()
+                )
         elif _IS_GFX95:
             paged_mqa_ctx_lens_2d = dsa_backend_hip.sharded_index_k_ctx_lens(
                 self, forward_mode, cache_seqlens_int32, seqlens_expanded, bs

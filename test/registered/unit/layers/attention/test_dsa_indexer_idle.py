@@ -47,6 +47,25 @@ class TestDSAIndexerIdle(unittest.TestCase):
         ):
             self.assertFalse(Indexer._should_skip_logits_computation(indexer, batch))
 
+    def test_sm89_sink_decode_graphs_capture_only_the_dense_variant(self):
+        from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+        from sglang.srt.layers.attention.graph_variants import DSA_DENSE
+
+        variants = DeepseekSparseAttnBackend.get_decode_graph_variants
+        backend = SimpleNamespace(
+            triton_sink_sm89=True, max_context_len=2048, dsa_index_topk=2048
+        )
+        policy = variants(backend, ForwardMode.DECODE, 1)
+        self.assertEqual(policy.capture_labels, (DSA_DENSE,))
+        long_batch = SimpleNamespace(seq_lens_cpu=torch.tensor([2048]))
+        self.assertEqual(policy.select(long_batch), DSA_DENSE)
+
+        backend.max_context_len = 2049
+        with self.assertRaisesRegex(ValueError, "context-length <= index_topk=2048"):
+            variants(backend, ForwardMode.DECODE, 1)
+        backend.triton_sink_sm89 = False
+        self.assertIsNone(variants(backend, ForwardMode.DECODE, 1))
+
     def test_builds_invalid_topk_rows_for_padded_idle_tokens(self):
         result = _make_eager_idle_topk_result(
             torch.empty((8, 16)),
