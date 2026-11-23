@@ -106,7 +106,7 @@ class RunnerView:
             getattr(self.model_config, "hf_text_config", None)
             or self.model_config.hf_config
         )
-        hidden_size = getattr(hf_cfg, "hidden_size", 7168)
+        hidden_size = _model_moe_hidden_size(self.model)
         topk = getattr(hf_cfg, "num_experts_per_tok", 8)
         _raw_max_hits = getattr(self.server_args, "cpu_offload_max_hits", 0)
         gctx = init_cuda_graph_offload(
@@ -368,6 +368,16 @@ def _model_moe_layer_ids(model) -> set[int]:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
     return {m.layer_id for m in model.modules() if isinstance(m, FusedMoE)}
+
+
+def _model_moe_hidden_size(model) -> int:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+    # Experts may run on a latent narrower than the model width (Hy4-Flash).
+    widths = {m.hidden_size for m in model.modules() if isinstance(m, FusedMoE)}
+    if len(widths) != 1:
+        raise ValueError(f"CPU offload needs one MoE input width; got {sorted(widths)}")
+    return widths.pop()
 
 
 def register_runner_model(runner):

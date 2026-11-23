@@ -364,6 +364,21 @@ class TestRunnerGuards(unittest.TestCase):
         ):
             runner_hooks.register_runner_model(self.runner)
 
+    def test_graph_buffer_width_is_the_expert_input_width(self):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        def moe(width):
+            layer = FusedMoE.__new__(FusedMoE)
+            torch.nn.Module.__init__(layer)
+            layer.hidden_size = width
+            return layer
+
+        # Hy4-Flash: 3072-wide model, experts on a 1536-wide latent.
+        model = torch.nn.Sequential(torch.nn.Linear(3072, 1536), moe(1536), moe(1536))
+        self.assertEqual(runner_hooks._model_moe_hidden_size(model), 1536)
+        with self.assertRaisesRegex(ValueError, "one MoE input width"):
+            runner_hooks._model_moe_hidden_size(torch.nn.Sequential(moe(4), moe(8)))
+
     def test_graph_buffers_follow_the_resolved_capture_buckets(self):
         self.graphs.decode.bs = [1, 256, 1024]
         self.assertEqual(runner_hooks.decode_graph_capacity(), 1024)

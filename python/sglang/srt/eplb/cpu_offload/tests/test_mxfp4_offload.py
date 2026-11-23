@@ -99,6 +99,7 @@ class TestDsv41RunnerValidation(unittest.TestCase):
             runner_hooks.validate_runner(self.runner)
 
     def test_graph_init_reads_nested_hf_text_config_and_n_routed_experts(self):
+        self.runner.model = None
         view = runner_hooks.RunnerView(self.runner)
         assigned: dict[int, int] = {}
         state = SimpleNamespace(
@@ -148,6 +149,7 @@ class TestDsv41RunnerValidation(unittest.TestCase):
             patch.object(
                 runner_hooks, "get_global_expert_location_metadata", return_value=None
             ),
+            patch.object(runner_hooks, "_model_moe_hidden_size", return_value=5120),
         ):
             view._init_cuda_graph_offload()
 

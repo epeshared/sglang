@@ -164,6 +164,7 @@ class GraphInitializationTests(unittest.TestCase):
             server_args=NS(enable_cpu_offload_fast_loop=True),
             tp_rank=1,
             model_config=NS(hf_config=NS(hidden_size=4, num_experts_per_tok=1)),
+            model=None,
         )
         engine = NS(
             initialized=True,
@@ -175,6 +176,7 @@ class GraphInitializationTests(unittest.TestCase):
         graph = NS(register_layer_from_daemon=lambda *a, **kw: False)
         with (
             patch.object(runner_hooks, "decode_graph_capacity", return_value=8),
+            patch.object(runner_hooks, "_model_moe_hidden_size", return_value=4),
             patch(
                 "sglang.srt.eplb.cpu_offload.get_cpu_offload_runtime",
                 return_value=runtime,
@@ -192,6 +194,7 @@ class GraphInitializationTests(unittest.TestCase):
             server_args=NS(enable_cpu_offload_fast_loop=True),
             tp_rank=0,
             model_config=NS(hf_config=NS(hidden_size=4, num_experts_per_tok=1)),
+            model=None,
         )
         runtime = NS(
             engine=NS(initialized=True, _daemon=object()),
@@ -201,6 +204,7 @@ class GraphInitializationTests(unittest.TestCase):
             with (
                 self.subTest(value=value),
                 patch.object(runner_hooks, "decode_graph_capacity", return_value=8),
+            patch.object(runner_hooks, "_model_moe_hidden_size", return_value=4),
                 patch(
                     "sglang.srt.eplb.cpu_offload.get_cpu_offload_runtime",
                     return_value=runtime,
