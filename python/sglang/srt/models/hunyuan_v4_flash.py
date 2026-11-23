@@ -78,7 +78,7 @@ from sglang.srt.models.hunyuan_v4 import (
 )
 from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
@@ -732,6 +732,21 @@ class FlashEngramHasher(EngramHasher):
         return hash_ids
 
 
+class _HostTensorRef:
+    """Hands a registered host tensor to Triton by its device-visible address."""
+
+    def __init__(self, host: torch.Tensor, device_ptr: int):
+        self.shape = host.shape
+        self.dtype = host.dtype
+        self._ptr = device_ptr
+
+    def data_ptr(self) -> int:
+        return self._ptr
+
+    def is_contiguous(self) -> bool:
+        return True
+
+
 class FlashEngramEmbedding(nn.Module):
     def __init__(self, sizes, dim: int, fp8: bool):
         super().__init__()
@@ -750,22 +765,64 @@ class FlashEngramEmbedding(nn.Module):
         self.weight_scale_inv = nn.Parameter(
             torch.empty(0, dtype=torch.bfloat16), requires_grad=False
         )
+        self.on_host = get_exec().moe.cpu_offload_engram_on_host
+        # Host-resident table: [rows, dim] bf16 in registered host memory.
+        self.host_weight: Optional[torch.Tensor] = None
+        self._host_table = None
+
+    @property
+    def materialized(self) -> bool:
+        return self.host_weight is not None or self.weight.numel() > 0
+
+    def kernel_table(self):
+        """Table the lookup kernel reads: the device parameter or the host copy."""
+        if self.host_weight is None:
+            return self.weight
+        return _HostTensorRef(self.host_weight, self._host_table.device_ptr)
 
     def load(self, leaf: str, value: torch.Tensor) -> None:
         if value.shape[0] != self.num_embeddings:
             raise ValueError(f"Invalid Engram table rows: {tuple(value.shape)}")
+        if self.on_host:
+            self._load_host(leaf, value)
+            return
         param = getattr(self, leaf)
         param.data = torch.empty(
             (self.rows, *value.shape[1:]), dtype=value.dtype, device=param.device
         )
         param.data.copy_(value[self.vocab_start : self.vocab_end])
 
+    def _load_host(self, leaf: str, value: torch.Tensor) -> None:
+        from sglang.srt.arg_groups.engram_config import EngramReplication
+        from sglang.srt.layers.engram import _HostTable
+
+        if leaf != "weight" or value.dtype != torch.bfloat16 or value.dim() != 2:
+            raise ValueError(
+                "Host-resident Engram supports bf16 tables without scales, "
+                f"got {leaf} {value.dtype} {tuple(value.shape)}"
+            )
+        nbytes = self.rows * self.dim * value.element_size()
+        self._host_table = _HostTable(
+            EngramReplication.NONE,
+            max(1, nbytes),
+            f"sglang_engram_hy4_{self.vocab_start}",
+            get_parallel().tp_group,
+        )
+        self.host_weight = (
+            self._host_table.bytes[:nbytes].view(torch.bfloat16).view(self.rows, self.dim)
+        )
+        self.host_weight.copy_(value[self.vocab_start : self.vocab_end])
+        self._host_table.dirty = True
+        self._host_table.finish_load(f"rows {self.vocab_start}:{self.vocab_end}")
+
     def forward(self, hashes: torch.Tensor) -> torch.Tensor:
         local = hashes[:, self.head_start : self.head_end].to(torch.int64)
-        if self.weight.numel() == 0:
+        if not self.materialized:
             # Dummy weights never materialize the table.
             return hashes.new_zeros((*local.shape, self.dim), dtype=torch.float32)
         rows = (local - self.vocab_start).clamp(0, self.rows - 1)
+        if self.host_weight is not None:
+            return self.host_weight[rows.cpu()].float().to(hashes.device)
         out = self.weight[rows].float()
         if self.weight_scale_inv.numel():
             out = out * self.weight_scale_inv[rows].float()[..., None]
@@ -863,13 +920,13 @@ class FlashEngram(nn.Module):
         if hidden.shape[0] == 0:
             return hidden
         table = self.multi_head_embedding
-        if table.weight.numel() and hidden.is_cuda:
+        if table.materialized and hidden.is_cuda:
             x = hy4_flash_engram_lookup(
                 hashes,
                 table.head_start,
                 self.local_heads,
                 table.vocab_start,
-                table.weight,
+                table.kernel_table(),
                 table.weight_scale_inv,
                 self.lookup_gamma,
             )

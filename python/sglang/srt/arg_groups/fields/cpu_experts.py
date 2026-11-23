@@ -29,6 +29,13 @@ class CpuOffloadFields(msgspec.Struct):
             action=argparse.BooleanOptionalAction,
         ),
     ] = False
+    cpu_offload_engram_on_host: A[
+        bool,
+        Arg(
+            help="Hy4-Flash：Engram 表放在锁页主机内存，GPU 经统一地址直接查表",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = False
     cpu_offload_static_cold_map: A[
         Optional[str], "静态冷专家 JSON 表路径，每层每卡按表把冷专家放到 CPU"
     ] = None
