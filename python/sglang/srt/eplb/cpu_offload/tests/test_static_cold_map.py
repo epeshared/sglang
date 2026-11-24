@@ -89,6 +89,142 @@ class TestStaticColdMap(unittest.TestCase):
         self.assertEqual(lut.tolist(), [-1] * 8)
         self.assertEqual(weights.data_ptr(), before)
 
+    def test_prefill_uses_wide_rows_and_restores_decode_rows(self):
+        from unittest.mock import patch
+
+        from sglang.srt.eplb.cpu_offload.static_cold_dispatch import (
+            begin_static_cold,
+            commit_static_cold,
+        )
+
+        events = []
+
+        class _Counter:
+            def item(self):
+                return 0
+
+        class _WideGctx:
+            def __init__(self, fail_commit=False):
+                self.initialized = True
+                self._static_cold_luts = {0: True}
+                self.decode_max_tokens = 4
+                self.max_tokens = 4
+                self.has_wide_rows = True
+                self._combine_fail_counter = _Counter()
+                self._status_buf = _Counter()
+                self.fail_commit = fail_commit
+
+            def select_rows(self, wide):
+                events.append(("rows", wide))
+                self.max_tokens = 8 if wide else 4
+
+            def begin_offload(self, layer_id, hidden, *a, **kw):
+                events.append(("begin", hidden.shape[0], self.max_tokens))
+                return {"layer_id": layer_id}
+
+            def commit_offload(self, ctx, out):
+                events.append(("commit", out.shape[0]))
+                if self.fail_commit:
+                    raise RuntimeError("boom")
+                return out
+
+        rt = SimpleNamespace(
+            static_cold_map=SimpleNamespace(experts_per_rank=4), local_rank=0
+        )
+        hidden = torch.zeros(10, 2)
+        ids = torch.zeros(10, 2, dtype=torch.int32)
+        weights = torch.ones(10, 2)
+        patches = lambda g: (
+            patch(
+                "sglang.srt.eplb.cpu_offload.static_cold_dispatch.get_cuda_graph_offload_ctx",
+                return_value=g,
+            ),
+            patch("torch.cuda.current_stream", return_value=SimpleNamespace(cuda_stream=0)),
+        )
+        gctx = _WideGctx()
+        p1, p2 = patches(gctx)
+        with p1, p2:
+            ctx = begin_static_cold(rt, 0, hidden, ids, weights, capturing=False)
+            commit_static_cold(ctx, torch.zeros(10, 2))
+        # Chunks follow the wide row count; decode rows come back after the layer.
+        self.assertEqual(
+            events,
+            [("rows", True), ("begin", 8, 8), ("commit", 8), ("begin", 2, 8),
+             ("commit", 2), ("rows", False)],
+        )
+        self.assertEqual(gctx.max_tokens, 4)
+
+        # Within the wide capacity: one request, still restored.
+        events.clear()
+        p1, p2 = patches(gctx)
+        with p1, p2:
+            ctx = begin_static_cold(rt, 0, hidden[:6], ids[:6], weights[:6], capturing=False)
+            commit_static_cold(ctx, torch.zeros(6, 2))
+        self.assertEqual(
+            events, [("rows", True), ("begin", 6, 8), ("commit", 6), ("rows", False)]
+        )
+
+        # Decode-sized batches never switch rows.
+        events.clear()
+        p1, p2 = patches(gctx)
+        with p1, p2:
+            ctx = begin_static_cold(rt, 0, hidden[:3], ids[:3], weights[:3], capturing=False)
+            commit_static_cold(ctx, torch.zeros(3, 2))
+        self.assertEqual(events, [("begin", 3, 4), ("commit", 3)])
+
+        # A failing commit still restores the decode rows.
+        events.clear()
+        bad = _WideGctx(fail_commit=True)
+        p1, p2 = patches(bad)
+        with p1, p2:
+            ctx = begin_static_cold(rt, 0, hidden, ids, weights, capturing=False)
+            with self.assertRaises(RuntimeError):
+                commit_static_cold(ctx, torch.zeros(10, 2))
+        self.assertEqual(events[-1], ("rows", False))
+        self.assertEqual(bad.max_tokens, 4)
+
+    def test_wide_rows_mirror_decode_buffers(self):
+        from sglang.srt.eplb.cpu_offload.cuda_graph_offload import (
+            CudaGraphOffloadContext,
+        )
+
+        ctx = CudaGraphOffloadContext(hidden_size=3, topk=2, max_tokens=4, max_hits=4)
+        ctx._initialized = True
+        ctx._cpu_topk_ids_buf = torch.full((4, 2), -1, dtype=torch.int32)
+        ctx._cpu_topk_w_buf = torch.zeros(4, 2)
+        ctx._cpu_output_buf = torch.zeros(4, 3, dtype=torch.bfloat16)
+        ctx._token_mask_f = torch.zeros(4, 1, dtype=torch.bfloat16)
+        ctx._token_mask_i_buf = torch.zeros(4, dtype=torch.int32)
+        ctx._hit_indices_buf = torch.full((4,), -1, dtype=torch.int32)
+        ctx._compact_input_buf = torch.zeros(4, 3, dtype=torch.bfloat16)
+        ctx._compact_output_buf = torch.zeros(4, 3, dtype=torch.bfloat16)
+        ctx._compact_ids_buf = torch.full((4, 2), -1, dtype=torch.int32)
+        ctx._compact_weights_buf = torch.zeros(4, 2)
+        narrow_ids = ctx._compact_ids_buf
+
+        ctx.enable_wide_rows(16)
+        self.assertEqual((ctx.max_tokens, ctx.max_hits), (4, 4))
+        ctx.select_rows(True)
+        self.assertEqual((ctx.max_tokens, ctx.max_hits, ctx.decode_max_tokens), (16, 16, 4))
+        self.assertEqual(tuple(ctx._cpu_output_buf.shape), (16, 3))
+        self.assertEqual(ctx._cpu_output_buf.dtype, torch.bfloat16)
+        self.assertEqual(tuple(ctx._compact_ids_buf.shape), (16, 2))
+        self.assertTrue(bool((ctx._compact_ids_buf == -1).all()))
+        self.assertTrue(bool((ctx._hit_indices_buf == -1).all()))
+        self.assertTrue(bool((ctx._compact_weights_buf == 0).all()))
+        self.assertIsNone(ctx._slot_weight_buf)
+        ctx.select_rows(False)
+        self.assertIs(ctx._compact_ids_buf, narrow_ids)
+        self.assertEqual((ctx.max_tokens, ctx.max_hits), (4, 4))
+
+        small = CudaGraphOffloadContext(hidden_size=3, topk=2, max_tokens=4, max_hits=4)
+        small._initialized = True
+        small.enable_wide_rows(4)
+        self.assertFalse(small.has_wide_rows)
+        small.select_rows(False)
+        with self.assertRaises(RuntimeError):
+            small.select_rows(True)
+
     def test_prefill_overlaps_first_chunk_and_checks_fail_once(self):
         from unittest.mock import patch
 
@@ -113,6 +249,8 @@ class TestStaticColdMap(unittest.TestCase):
                 self.initialized = True
                 self._static_cold_luts = {0: True}
                 self.max_tokens = 4
+                self.decode_max_tokens = 4
+                self.has_wide_rows = False
                 self._combine_fail_counter = _FakeCounter(0)
                 self._status_buf = _FakeCounter(0)
                 self.fail_on_chunk = fail_on_chunk

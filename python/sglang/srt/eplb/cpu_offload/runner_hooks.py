@@ -21,6 +21,12 @@ def get_global_expert_location_metadata():
     return get_metadata()
 
 
+def _static_prefill_rows() -> int:
+    # Arbitrary default; bf16 rows must fit the 16 MiB slot payload (about 1350 rows
+    # at hidden 3072), which RemoteMOE._submit_layout checks per request.
+    return int(os.environ.get("CPU_OFFLOAD_STATIC_PREFILL_ROWS", "1024"))
+
+
 def decode_graph_capacity():
     """读取新版已解析的捕获批量，不能用旧字段缺失时的 256 代替。"""
     from sglang.srt.runtime_context import get_exec
@@ -118,6 +124,8 @@ class RunnerView:
         )
         if gctx is None:
             raise RuntimeError("CPU 图 offload 上下文初始化失败")
+        if static:
+            gctx.enable_wide_rows(_static_prefill_rows())
 
         # Register layers with the graph offload context by borrowing
         # the RemoteMOE instances from DaemonBackend.

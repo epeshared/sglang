@@ -149,6 +149,20 @@ _DIRECT_IN = _env_bool("CPU_OFFLOAD_DIRECT_IN", False)
 _DIRECT_OUT = _env_bool("CPU_OFFLOAD_DIRECT_OUT", False)
 
 
+# Per-row scratch buffers; dim 0 is max_tokens (T) or max_hits (MH) rows.
+# Eager static-cold prefill swaps in a wider set of the same buffers.
+_T_ROW_BUFFERS = (
+    "_cpu_topk_ids_buf", "_cpu_topk_w_buf", "_cpu_output_buf", "_token_mask_f",
+    "_token_mask_i_buf", "_slot_weight_buf",
+)
+_MH_ROW_BUFFERS = (
+    "_hit_indices_buf", "_compact_input_buf", "_compact_output_buf",
+    "_compact_ids_buf", "_compact_weights_buf", "_compact_q_buf", "_compact_scale_buf",
+)
+# Index buffers start at -1 (empty / inactive expert column); the rest start at 0.
+_NEG_ONE_ROW_BUFFERS = ("_cpu_topk_ids_buf", "_hit_indices_buf", "_compact_ids_buf")
+
+
 class CudaGraphOffloadContext:
     """Per-rank context for CUDA-graph-compatible CPU offload.
 
@@ -169,6 +183,10 @@ class CudaGraphOffloadContext:
         self.hidden_size = hidden_size
         self.topk = topk
         self.max_tokens = max_tokens
+        # Rows the captured decode graphs were sized for; max_tokens/max_hits only
+        # differ from it while wide prefill rows are selected.
+        self.decode_max_tokens = max_tokens
+        self._row_sets: Optional[dict[bool, dict]] = None
         self.max_spins = max_spins
         # GPU-side activation quantization: the gather kernel emits int8 + a
         # per-row scale instead of bf16, halving the D2H payload and letting the
@@ -608,6 +626,46 @@ class CudaGraphOffloadContext:
             getattr(remote_moe, "_kernel_path_ready", False),
         )
         return True
+
+    def enable_wide_rows(self, rows: int) -> None:
+        """Allocate a second, wider set of row buffers for eager prefill chunks.
+
+        Captured decode graphs keep the narrow buffers' addresses and their
+        max_hits-row copy sizes; only select_rows(True) outside capture uses these.
+        """
+        if not self._initialized or rows <= self.decode_max_tokens:
+            return
+        narrow = self._current_rows()
+        wide = {"max_tokens": rows, "max_hits": rows}
+        for name in _T_ROW_BUFFERS + _MH_ROW_BUFFERS:
+            buf = narrow[name]
+            if buf is None:
+                wide[name] = None
+                continue
+            fill = -1 if name in _NEG_ONE_ROW_BUFFERS else 0
+            wide[name] = torch.full(
+                (rows, *buf.shape[1:]), fill, dtype=buf.dtype, device=buf.device
+            )
+        self._row_sets = {False: narrow, True: wide}
+        logger.info("[cuda_graph_offload] wide prefill rows=%d", rows)
+
+    @property
+    def has_wide_rows(self) -> bool:
+        return self._row_sets is not None
+
+    def _current_rows(self) -> dict:
+        names = ("max_tokens", "max_hits") + _T_ROW_BUFFERS + _MH_ROW_BUFFERS
+        return {name: getattr(self, name, None) for name in names}
+
+    def select_rows(self, wide: bool) -> None:
+        if self._row_sets is None:
+            if wide:
+                raise RuntimeError("wide prefill rows were not allocated")
+            return
+        if wide and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("wide prefill rows must not be captured into a graph")
+        for name, value in self._row_sets[wide].items():
+            setattr(self, name, value)
 
     def has_layer(self, layer_id: int) -> bool:
         return layer_id in self._layers

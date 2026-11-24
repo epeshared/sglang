@@ -30,6 +30,23 @@ def begin_static_cold(runtime, layer_id, hidden, ids, weights, capturing):
     local = runtime.static_cold_map.experts_per_rank
     lo = runtime.local_rank * local
     hi = lo + local - 1
+    # Eager prefill beyond the decode graph rows uses the wide buffers, so each
+    # chunk rereads the cold expert weights far fewer times per layer.
+    wide = not capturing and hidden.shape[0] > gctx.decode_max_tokens and gctx.has_wide_rows
+    if wide:
+        gctx.select_rows(True)
+    elif gctx.has_wide_rows and gctx.max_tokens != gctx.decode_max_tokens:
+        # A forward that raised between begin and commit left the wide rows on.
+        gctx.select_rows(False)
+    try:
+        return _begin_rows(gctx, layer_id, hidden, ids, weights, lo, hi, capturing, wide)
+    except BaseException:
+        if wide:
+            gctx.select_rows(False)
+        raise
+
+
+def _begin_rows(gctx, layer_id, hidden, ids, weights, lo, hi, capturing, wide):
     if hidden.shape[0] > gctx.max_tokens:
         if capturing:
             raise ValueError("静态冷专家的解码批量超出了图缓冲容量")
@@ -46,9 +63,10 @@ def begin_static_cold(runtime, layer_id, hidden, ids, weights, capturing):
             "masked_topk_ids": ids,
             "first_chunk": first_chunk,
             "prefill_batches": (hidden, ids, weights, lo, hi),
+            "wide_rows": wide,
         }
     context = _enqueue(gctx, layer_id, hidden, ids, weights, lo, hi)
-    context.update(gctx=gctx, capturing=capturing)
+    context.update(gctx=gctx, capturing=capturing, wide_rows=wide)
     return context
 
 
@@ -73,6 +91,14 @@ def _check_prefill_waits(gctx, layer_id):
 
 
 def commit_static_cold(context, output):
+    try:
+        return _commit_rows(context, output)
+    finally:
+        if context.get("wide_rows"):
+            context["gctx"].select_rows(False)
+
+
+def _commit_rows(context, output):
     gctx = context["gctx"]
     layer_id = context["layer_id"]
     batches = context.get("prefill_batches")
