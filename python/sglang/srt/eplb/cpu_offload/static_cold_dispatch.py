@@ -56,13 +56,19 @@ def _begin_rows(gctx, layer_id, hidden, ids, weights, lo, hi, capturing, wide):
         first_chunk = _enqueue(
             gctx, layer_id, hidden[first_rows], ids[first_rows], weights[first_rows], lo, hi
         )
+        # The remaining chunks are only sent at commit time, after the GPU hot
+        # experts ran; the triton fused kernel writes its output into `hidden`
+        # in place (inplace=True), so snapshot their inputs now.
+        rest = slice(gctx.max_tokens, None)
         return {
             "static_cold": True,
             "gctx": gctx,
             "layer_id": layer_id,
             "masked_topk_ids": ids,
             "first_chunk": first_chunk,
-            "prefill_batches": (hidden, ids, weights, lo, hi),
+            "prefill_batches": (
+                hidden[rest].clone(), ids[rest].clone(), weights[rest].clone(), lo, hi
+            ),
             "wide_rows": wide,
         }
     context = _enqueue(gctx, layer_id, hidden, ids, weights, lo, hi)
@@ -113,9 +119,11 @@ def _commit_rows(context, output):
     gctx.commit_offload(context["first_chunk"], output[first_rows])
     # 每块 commit_offload 内部已将副流 join 回主流并在主流完成 scatter-add，
     # 下一块的 _enqueue 排在主流其后，因此无需在块间做主机同步；整层末尾核对一次失败计数。
-    for start in range(gctx.max_tokens, hidden.shape[0], gctx.max_tokens):
+    # `batches` holds only the rows after the first chunk (copied in begin).
+    for start in range(0, hidden.shape[0], gctx.max_tokens):
         rows = slice(start, start + gctx.max_tokens)
+        out_rows = slice(gctx.max_tokens + start, gctx.max_tokens + start + gctx.max_tokens)
         chunk = _enqueue(gctx, layer_id, hidden[rows], ids[rows], weights[rows], lo, hi)
-        gctx.commit_offload(chunk, output[rows])
+        gctx.commit_offload(chunk, output[out_rows])
     _check_prefill_waits(gctx, layer_id)
     return output
