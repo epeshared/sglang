@@ -3,11 +3,12 @@
 import torch
 
 
-def prepare_static_cold(ctx, lookup, ids, weights, stream, dma_args):
+def prepare_static_cold(ctx, lookup, ids, weights, stream, dma_args, max_hits=None):
     import moe_cpu_engine as engine
 
     if ids.ndim != 2 or weights.shape != ids.shape or ids.shape[1] != ctx.topk:
         raise ValueError("静态冷专家路由维度与该层 top-k 配置不一致")
+    active_max_hits = ctx.max_hits if max_hits is None else int(max_hits)
     ids = ids.to(torch.int32).contiguous()
     weights = weights.to(torch.float32).contiguous()
     masked = torch.empty_like(ids)
@@ -28,7 +29,7 @@ def prepare_static_cold(ctx, lookup, ids, weights, stream, dma_args):
         ctx._hit_indices_buf.data_ptr(),
         ids.shape[0],
         ctx.topk,
-        ctx.max_hits,
+        active_max_hits,
         **(dma_args or {}),
     )
     if rc != 0:
@@ -36,16 +37,17 @@ def prepare_static_cold(ctx, lookup, ids, weights, stream, dma_args):
     return masked
 
 
-def gather_static_cold(ctx, rm, hidden, stream, direct_in):
+def gather_static_cold(ctx, rm, hidden, stream, direct_in, max_hits=None):
     import moe_cpu_engine as engine
 
+    active_max_hits = ctx.max_hits if max_hits is None else int(max_hits)
     args = dict(
         stream=stream,
         src_h=hidden.data_ptr(),
         row_cold_ids_dev=ctx._cpu_topk_ids_buf.data_ptr(),
         row_cold_w_dev=ctx._cpu_topk_w_buf.data_ptr(),
         hit_indices_dev=ctx._hit_indices_buf.data_ptr(),
-        max_hits=ctx.max_hits,
+        max_hits=active_max_hits,
         H=ctx.hidden_size,
         K=ctx.topk,
     )
@@ -53,7 +55,7 @@ def gather_static_cold(ctx, rm, hidden, stream, direct_in):
         rc = engine.cpu_client_cuda_gather_submit_int8_lut(
             **args,
             has_hit_dev=ctx._has_any_hit_buf.data_ptr(),
-            **rm.direct_in_args(ntokens=ctx.max_hits),
+            **rm.direct_in_args(ntokens=active_max_hits),
         )
     else:
         args.update(

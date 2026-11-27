@@ -317,3 +317,128 @@ class TestStaticColdMap(unittest.TestCase):
             bad_ctx = begin_static_cold(rt, 0, hidden, ids, weights, capturing=False)
             with self.assertRaisesRegex(RuntimeError, "预填充分块等待失败"):
                 commit_static_cold(bad_ctx, torch.zeros(10, 2))
+
+    def test_prefill_compact_filters_before_chunking_and_scatters_back(self):
+        from unittest.mock import patch
+
+        from sglang.srt.eplb.cpu_offload.static_cold_dispatch import (
+            begin_static_cold,
+            commit_static_cold,
+        )
+
+        # Cold experts: global id 1 -> compact 0, global id 5 -> compact 1; others -1.
+        lut = torch.tensor([-1, 0, -1, -1, -1, 1, -1, -1], dtype=torch.int32)
+        events = []
+
+        class _Counter:
+            def __init__(self, value=0):
+                self.value = value
+
+            def item(self):
+                return self.value
+
+        class _CompactGctx:
+            def __init__(self, wide_cap=4, fail_on_chunk=None):
+                self.initialized = True
+                self._static_cold_luts = {0: lut}
+                self.decode_max_tokens = 2
+                self.max_tokens = 2
+                self.has_wide_rows = True
+                self.wide_cap = wide_cap
+                self._combine_fail_counter = _Counter(0)
+                self._status_buf = _Counter(0)
+                self.fail_on_chunk = fail_on_chunk
+                self.chunk_idx = 0
+
+            def select_rows(self, wide):
+                self.max_tokens = self.wide_cap if wide else self.decode_max_tokens
+
+            def begin_offload(self, layer_id, hidden, ids, weights, *a, **kw):
+                idx = self.chunk_idx
+                self.chunk_idx += 1
+                events.append(("begin", idx, hidden.shape[0], kw.get("max_hits_override")))
+                return {"chunk": idx, "layer_id": layer_id, "h": hidden.clone()}
+
+            def commit_offload(self, ctx, out):
+                events.append(("commit", ctx["chunk"], out.shape[0]))
+                if self.fail_on_chunk == ctx["chunk"]:
+                    self._combine_fail_counter.value += 1
+                # Deterministic contribution: 2 * hidden
+                out.add_(ctx["h"] * 2.0)
+                return out
+
+        rt = SimpleNamespace(
+            static_cold_map=SimpleNamespace(experts_per_rank=4), local_rank=0
+        )
+        # 10 rows (> wide_cap=4), only 3 hit rows (rows 2, 5, 9); includes -1 padding id.
+        hidden = torch.arange(20, dtype=torch.bfloat16).reshape(10, 2)
+        ids = torch.full((10, 2), 0, dtype=torch.int32)
+        ids[0, 1] = -1
+        ids[2, 0] = 1
+        ids[5, 1] = 5
+        ids[9, 0] = 1
+        ids[9, 1] = 5
+        weights = torch.ones(10, 2)
+
+        gctx = _CompactGctx(wide_cap=4)
+        with (
+            patch("sglang.srt.eplb.cpu_offload.static_cold_dispatch._PREFILL_COMPACT", True),
+            patch(
+                "sglang.srt.eplb.cpu_offload.static_cold_dispatch.get_cuda_graph_offload_ctx",
+                return_value=gctx,
+            ),
+            patch("torch.cuda.current_stream", return_value=SimpleNamespace(cuda_stream=0)),
+        ):
+            # 1) Sparse: 3 hit rows out of 10 -> 1 single overlapped chunk, max_hits_override=3!
+            xh = hidden.clone()
+            out = torch.ones_like(hidden)
+            ctx = begin_static_cold(rt, 0, xh, ids, weights, capturing=False)
+            self.assertEqual(events, [("begin", 0, 3, 3)])
+            # Simulate Triton hot-expert inplace overwrite between begin and commit.
+            xh.fill_(-99)
+            commit_static_cold(ctx, out)
+            self.assertEqual(events, [("begin", 0, 3, 3), ("commit", 0, 3)])
+            self.assertEqual(gctx.max_tokens, 2)
+            for r in range(10):
+                want = (1 + hidden[r] * 2) if r in (2, 5, 9) else torch.ones(2, dtype=torch.bfloat16)
+                self.assertTrue(torch.equal(out[r], want))
+
+            # 2) Zero hits -> 0 chunks submitted, output untouched.
+            events.clear()
+            ids_zero = torch.zeros((10, 2), dtype=torch.int32)
+            out0 = torch.full_like(hidden, 3)
+            ctx0 = begin_static_cold(rt, 0, hidden.clone(), ids_zero, weights, capturing=False)
+            commit_static_cold(ctx0, out0)
+            self.assertEqual(events, [])
+            self.assertTrue(torch.equal(out0, torch.full_like(hidden, 3)))
+
+            # 3) Dense (> wide_cap=2): 3 hit rows split as 2 + 1 with exact max_hits_override.
+            events.clear()
+            gctx2 = _CompactGctx(wide_cap=2)
+            with patch(
+                "sglang.srt.eplb.cpu_offload.static_cold_dispatch.get_cuda_graph_offload_ctx",
+                return_value=gctx2,
+            ):
+                xh2 = hidden.clone()
+                out2 = torch.ones_like(hidden)
+                ctx2 = begin_static_cold(rt, 0, xh2, ids, weights, capturing=False)
+                self.assertEqual(events, [("begin", 0, 2, 2)])
+                xh2.fill_(-99)
+                commit_static_cold(ctx2, out2)
+                self.assertEqual(
+                    events,
+                    [("begin", 0, 2, 2), ("commit", 0, 2), ("begin", 1, 1, 1), ("commit", 1, 1)],
+                )
+                for r in range(10):
+                    want = (1 + hidden[r] * 2) if r in (2, 5, 9) else torch.ones(2, dtype=torch.bfloat16)
+                    self.assertTrue(torch.equal(out2[r], want))
+
+            # 4) Failure in second compacted chunk is caught at end of layer.
+            bad_gctx2 = _CompactGctx(wide_cap=2, fail_on_chunk=1)
+            with patch(
+                "sglang.srt.eplb.cpu_offload.static_cold_dispatch.get_cuda_graph_offload_ctx",
+                return_value=bad_gctx2,
+            ):
+                bad_ctx2 = begin_static_cold(rt, 0, hidden.clone(), ids, weights, capturing=False)
+                with self.assertRaisesRegex(RuntimeError, "预填充分块等待失败"):
+                    commit_static_cold(bad_ctx2, torch.zeros_like(hidden))

@@ -16,7 +16,17 @@ _PREFILL_TRACE = os.environ.get("CPU_OFFLOAD_PREFILL_TRACE", "").strip().lower()
     "yes",
     "on",
 )
+# Opt-in full-batch LUT compaction for eager prefill: filter hit rows across the
+# whole chunk before splitting so sparse cold hits overlap with GPU hot experts
+# in a single CPU round-trip instead of N/chunk_rows serial chunks. Default off.
+_PREFILL_COMPACT = os.environ.get("CPU_OFFLOAD_PREFILL_COMPACT", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 _PREFILL_TRACE_FHS: dict[int, object] = {}
+_COMPACT_LOGGED_RANKS: set[int] = set()
 
 
 def _prefill_trace_fh(rank: int):
@@ -40,7 +50,10 @@ def _ev():
     return e
 
 
-def _enqueue(gctx, layer_id, hidden, ids, weights, local_lo, local_hi):
+def _enqueue(gctx, layer_id, hidden, ids, weights, local_lo, local_hi, max_hits_override=None):
+    kwargs = {}
+    if max_hits_override is not None:
+        kwargs["max_hits_override"] = int(max_hits_override)
     context = gctx.begin_offload(
         layer_id,
         hidden,
@@ -50,6 +63,7 @@ def _enqueue(gctx, layer_id, hidden, ids, weights, local_lo, local_hi):
         torch.cuda.current_stream().cuda_stream,
         local_expert_lo=local_lo,
         local_expert_hi=local_hi,
+        **kwargs,
     )
     if context is None:
         raise RuntimeError(f"静态冷专家提交失败，layer={layer_id}")
@@ -83,9 +97,97 @@ def begin_static_cold(runtime, layer_id, hidden, ids, weights, capturing):
         raise
 
 
+def _begin_compacted_prefill(gctx, layer_id, hidden, ids, weights, lo, hi, wide, rank, trace, t_begin):
+    if int(rank) not in _COMPACT_LOGGED_RANKS:
+        _COMPACT_LOGGED_RANKS.add(int(rank))
+        print(
+            f"[static_cold_dispatch] prefill_compact=ON (rank={int(rank)}, chunk_cap={int(gctx.max_tokens)})",
+            flush=True,
+        )
+    cold_lut = gctx._static_cold_luts[layer_id]
+    lut_size = int(cold_lut.shape[0])
+    safe_ids = ids.to(torch.int64).clamp(min=0, max=lut_size - 1)
+    valid = (ids >= 0) & (ids < lut_size)
+    has_cold = (valid & (cold_lut[safe_ids] >= 0)).any(dim=-1)
+    hit_rows = has_cold.nonzero(as_tuple=False).squeeze(-1)
+    n_hits = int(hit_rows.shape[0])
+    if n_hits == 0:
+        t_skip = _ev() if trace else None
+        ctx = {
+            "static_cold": True,
+            "gctx": gctx,
+            "layer_id": layer_id,
+            "masked_topk_ids": ids,
+            "skip_empty": True,
+            "wide_rows": wide,
+        }
+        if trace:
+            ctx["prefill_trace"] = {
+                "rank": int(rank),
+                "num_tokens": int(hidden.shape[0]),
+                "hit_rows": 0,
+                "chunk_rows": int(gctx.max_tokens),
+                "t_begin": t_begin,
+                "t_enq0": t_skip,
+                "t_clone": t_skip,
+            }
+        return ctx
+
+    # Gather only hit rows into contiguous tensors: protects inputs from the GPU
+    # hot-expert in-place write and removes empty padding rows before CPU submit.
+    c_hidden = hidden.index_select(0, hit_rows).contiguous()
+    c_ids = ids.index_select(0, hit_rows).contiguous()
+    c_weights = weights.index_select(0, hit_rows).contiguous()
+    t_gather = _ev() if trace else None
+
+    chunk_cap = int(gctx.max_tokens)
+    first_n = min(n_hits, chunk_cap)
+    first_chunk = _enqueue(
+        gctx,
+        layer_id,
+        c_hidden[:first_n],
+        c_ids[:first_n],
+        c_weights[:first_n],
+        lo,
+        hi,
+        max_hits_override=first_n,
+    )
+    t_enq0 = _ev() if trace else None
+    rest = (c_hidden[first_n:], c_ids[first_n:], c_weights[first_n:], lo, hi) if n_hits > first_n else None
+    ctx = {
+        "static_cold": True,
+        "gctx": gctx,
+        "layer_id": layer_id,
+        "masked_topk_ids": ids,
+        "first_chunk": first_chunk,
+        "compact_prefill": (hit_rows, c_hidden, first_n, rest),
+        "wide_rows": wide,
+    }
+    if trace:
+        ctx["prefill_trace"] = {
+            "rank": int(rank),
+            "num_tokens": int(hidden.shape[0]),
+            "hit_rows": n_hits,
+            "chunk_rows": chunk_cap,
+            "t_begin": t_begin,
+            "t_enq0": t_gather,
+            "t_clone": t_enq0,
+        }
+    return ctx
+
+
 def _begin_rows(gctx, layer_id, hidden, ids, weights, lo, hi, capturing, wide, rank=0):
     trace = _PREFILL_TRACE and not capturing
     t_begin = _ev() if trace else None
+    if (
+        _PREFILL_COMPACT
+        and not capturing
+        and hidden.shape[0] > gctx.decode_max_tokens
+        and isinstance(gctx._static_cold_luts.get(layer_id), torch.Tensor)
+    ):
+        return _begin_compacted_prefill(
+            gctx, layer_id, hidden, ids, weights, lo, hi, wide, rank, trace, t_begin
+        )
     if hidden.shape[0] > gctx.max_tokens:
         if capturing:
             raise ValueError("静态冷专家的解码批量超出了图缓冲容量")
@@ -138,7 +240,7 @@ def _begin_rows(gctx, layer_id, hidden, ids, weights, lo, hi, capturing, wide, r
     return context
 
 
-def _flush_prefill_trace(pt, layer_id, t_commit_start, t_c0_end, rest_events):
+def _flush_prefill_trace(pt, layer_id, t_commit_start, t_c0_end, rest_events, n_chunks_override=None):
     rest_enq_us = 0.0
     rest_commit_us = 0.0
     prev = t_c0_end
@@ -156,7 +258,7 @@ def _flush_prefill_trace(pt, layer_id, t_commit_start, t_c0_end, rest_events):
         "layer_id": int(layer_id),
         "num_tokens": pt["num_tokens"],
         "chunk_rows": pt["chunk_rows"],
-        "n_chunks": 1 + len(rest_events),
+        "n_chunks": (1 + len(rest_events)) if n_chunks_override is None else int(n_chunks_override),
         "chunk0_enqueue_us": float(t_begin.elapsed_time(t_enq0)) * 1000.0,
         "clone_us": float(t_enq0.elapsed_time(t_clone)) * 1000.0,
         "gpu_hot_us": float(t_clone.elapsed_time(t_commit_start)) * 1000.0,
@@ -166,6 +268,8 @@ def _flush_prefill_trace(pt, layer_id, t_commit_start, t_c0_end, rest_events):
         "rest_chunks_us": rest_enq_us + rest_commit_us,
         "total_us": float(t_begin.elapsed_time(prev)) * 1000.0,
     }
+    if "hit_rows" in pt:
+        rec["hit_rows"] = pt["hit_rows"]
     fh = _prefill_trace_fh(pt["rank"])
     fh.write(json.dumps(rec) + "\n")
     fh.flush()
@@ -204,6 +308,48 @@ def _commit_rows(context, output):
     layer_id = context["layer_id"]
     pt = context.get("prefill_trace")
     t_commit_start = _ev() if pt is not None else None
+    if context.get("skip_empty"):
+        if pt is not None:
+            torch.cuda.current_stream().synchronize()
+            _flush_prefill_trace(pt, layer_id, t_commit_start, t_commit_start, [], n_chunks_override=0)
+        return output
+
+    compact = context.get("compact_prefill")
+    if compact is not None:
+        hit_rows, c_hidden, first_n, rest = compact
+        c_out = torch.zeros_like(c_hidden)
+        gctx.commit_offload(context["first_chunk"], c_out[:first_n])
+        t_c0_end = _ev() if pt is not None else None
+        rest_events = []
+        if rest is not None:
+            r_hidden, r_ids, r_weights, lo, hi = rest
+            chunk_cap = int(gctx.max_tokens)
+            for start in range(0, r_hidden.shape[0], chunk_cap):
+                end = min(start + chunk_cap, r_hidden.shape[0])
+                chunk_len = end - start
+                chunk = _enqueue(
+                    gctx,
+                    layer_id,
+                    r_hidden[start:end],
+                    r_ids[start:end],
+                    r_weights[start:end],
+                    lo,
+                    hi,
+                    max_hits_override=chunk_len,
+                )
+                t_enq = _ev() if pt is not None else None
+                gctx.commit_offload(chunk, c_out[first_n + start : first_n + end])
+                if pt is not None:
+                    rest_events.append((t_enq, _ev()))
+        output.index_add_(0, hit_rows, c_out)
+        if rest is None:
+            _check_wait(gctx, layer_id)
+        else:
+            _check_prefill_waits(gctx, layer_id)
+        if pt is not None:
+            _flush_prefill_trace(pt, layer_id, t_commit_start, t_c0_end, rest_events)
+        return output
+
     batches = context.get("prefill_batches")
     if batches is None:
         output = gctx.commit_offload(context, output)

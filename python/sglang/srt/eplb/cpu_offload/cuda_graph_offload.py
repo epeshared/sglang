@@ -943,6 +943,7 @@ class CudaGraphOffloadContext:
         stream: int,
         local_expert_lo: int = -1,
         local_expert_hi: int = -1,
+        max_hits_override: Optional[int] = None,
     ) -> Optional[dict]:
         """Enqueue capturable filtering + D2H + DMA fence + submit.
 
@@ -1017,12 +1018,24 @@ class CudaGraphOffloadContext:
                 )
             return None
 
+        active_max_hits = (
+            self.max_hits if max_hits_override is None else int(max_hits_override)
+        )
+        if active_max_hits <= 0 or active_max_hits > self.max_hits:
+            raise ValueError(
+                f"invalid max_hits_override={active_max_hits} for max_hits={self.max_hits}"
+            )
+        if is_static and active_max_hits < num_tokens:
+            raise ValueError(
+                f"static cold active_max_hits={active_max_hits} < num_tokens={num_tokens}"
+            )
+
         # CPU_OFFLOAD_FUSED_PREPARE=1 时，下面 else 里这串小算子和副流上的
         # collect_hit_indices 合成一个 kernel 一次做完；条件不满足或启动失败
         # 返回 None，照原路径走，结果相同。开关关时这里只多一次 is None 判断。
         # dma_args: fused_prepare also stages this layer's request for copy-submit.
         dma_args = (
-            rm.dma_submit_args(ntokens=self.max_hits, input_is_int8=self._gpu_quant)
+            rm.dma_submit_args(ntokens=active_max_hits, input_is_int8=self._gpu_quant)
             if _DMA_SUBMIT and (is_static or self._fused_prepare_fn is not None)
             else None
         )
@@ -1039,7 +1052,13 @@ class CudaGraphOffloadContext:
             fused = (
                 None,
                 prepare_static_cold(
-                    self, cold_lut, topk_ids, topk_weights, stream, dma_args
+                    self,
+                    cold_lut,
+                    topk_ids,
+                    topk_weights,
+                    stream,
+                    dma_args,
+                    max_hits=active_max_hits,
                 ),
             )
         else:
@@ -1247,7 +1266,12 @@ class CudaGraphOffloadContext:
                 #    Columns 1..K-1 stay at pre-init -1 / 0 (daemon ignores them).
                 if is_static:
                     gather_static_cold(
-                        self, rm, hidden_states, off_stream_ptr, direct_in
+                        self,
+                        rm,
+                        hidden_states,
+                        off_stream_ptr,
+                        direct_in,
+                        max_hits=active_max_hits,
                     )
                 elif direct_in:
                     rc = _engine.cpu_client_cuda_gather_submit_int8(
@@ -1317,7 +1341,7 @@ class CudaGraphOffloadContext:
                     ),
                     topk_ids_ptr=int(self._compact_ids_buf.data_ptr()),
                     topk_weights_ptr=int(self._compact_weights_buf.data_ptr()),
-                    ntokens=self.max_hits,
+                    ntokens=active_max_hits,
                     has_hit_dev=int(self._has_any_hit_buf.data_ptr()),
                     input_scale_ptr=int(self._compact_scale_buf.data_ptr())
                     if self._gpu_quant
@@ -1380,6 +1404,7 @@ class CudaGraphOffloadContext:
             "use_side_stream": use_side_stream,
             "masked_topk_ids": masked_topk_ids,
             "num_tokens": num_tokens,
+            "active_max_hits": active_max_hits,
             "static_cold": is_static,
             "step_trace_cpu_events": step_cpu_events,
         }
@@ -1413,6 +1438,7 @@ class CudaGraphOffloadContext:
         layer_id = ctx["layer_id"]
         rm = self._layers[layer_id]
         num_tokens = ctx["num_tokens"]
+        active_max_hits = int(ctx.get("active_max_hits", self.max_hits))
         off_stream_ptr = ctx.get("offload_stream_ptr", ctx["stream"])
         use_side_stream = (
             ctx.get("use_side_stream", False) and self._offload_stream is not None
@@ -1426,13 +1452,13 @@ class CudaGraphOffloadContext:
         # -stream wait needed here — it's the same stream continuing in
         # program order from the earlier submit).
         try:
-            # Copy daemon output into compact_output_buf [max_hits, H].
-            # We DMA only max_hits rows (the same compact size sent in
-            # begin_offload), saving (N - max_hits)/N × PCIe bandwidth.
+            # Copy daemon output into compact_output_buf [active_max_hits, H].
+            # We DMA only active_max_hits rows (the same compact size sent in
+            # begin_offload), saving (N - active_max_hits)/N × PCIe bandwidth.
             rm.launch_wait_and_copyout(
                 stream_ptr=off_stream_ptr,
                 output_ptr=int(self._compact_output_buf.data_ptr()),
-                ntokens=self.max_hits,
+                ntokens=active_max_hits,
                 max_spins=self.max_spins,
                 **({"direct_out": True} if _DIRECT_OUT else {}),
                 **remote_trace_kwargs(
@@ -1542,7 +1568,7 @@ class CudaGraphOffloadContext:
                 dst=int(final_hidden_states.data_ptr()),
                 hit_indices_dev=int(self._hit_indices_buf.data_ptr()),
                 status_dev=self._status_dev,
-                max_hits=self.max_hits,
+                max_hits=active_max_hits,
                 H=self.hidden_size,
             )
             if rc != 0:
@@ -1559,7 +1585,7 @@ class CudaGraphOffloadContext:
                         int(final_hidden_states.data_ptr()),
                         int(self._hit_indices_buf.data_ptr()),
                         self._status_dev,
-                        self.max_hits,
+                        active_max_hits,
                         self.hidden_size,
                     )
                     if ctx.get("static_cold") and rc != 0:
