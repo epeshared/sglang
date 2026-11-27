@@ -532,3 +532,28 @@ class TestStaticColdMap(unittest.TestCase):
                 )
                 self.assertEqual(cfg_unfixed["BLOCK_SIZE_M"], 64)
                 self.assertEqual(align_calls, [(64, compacted_e)])
+
+    def test_hyv4_flash_allows_fake_pd_and_rejects_real_pd(self):
+        from sglang.srt.arg_groups.model_overrides.deepseek_v2 import (
+            _reject_unsupported_hyv4_flash,
+        )
+
+        def _cfg(mode, backend):
+            return SimpleNamespace(
+                speculative_algorithm=None,
+                enable_dp_attention=False,
+                attn_dp_size=1,
+                dp_size=1,
+                moe_a2a_backend="none",
+                enable_waterfill=False,
+                enable_hierarchical_cache=False,
+                enable_hisparse=False,
+                enable_two_batch_overlap=False,
+                enable_single_batch_overlap=False,
+                disaggregation_mode=mode,
+                disaggregation_transfer_backend=backend,
+            )
+
+        _reject_unsupported_hyv4_flash(_cfg("decode", "fake"))
+        with self.assertRaisesRegex(ValueError, "PD disaggregation"):
+            _reject_unsupported_hyv4_flash(_cfg("decode", "mooncake"))

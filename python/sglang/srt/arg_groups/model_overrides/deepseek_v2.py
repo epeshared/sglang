@@ -52,7 +52,12 @@ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
         "--enable-hisparse": cfg.enable_hisparse,
         "two-batch overlap": cfg.enable_two_batch_overlap,
         "single-batch overlap": cfg.enable_single_batch_overlap,
-        "PD disaggregation": cfg.disaggregation_mode != "null",
+        # Real PD transfer needs _raw_keys handoff for FlashCompressedIndexer;
+        # the fake backend transfers nothing and is used for single-node decode benchmarks.
+        "PD disaggregation": (
+            cfg.disaggregation_mode != "null"
+            and cfg.disaggregation_transfer_backend != "fake"
+        ),
     }
     names = [name for name, enabled in unsupported.items() if enabled]
     if names:
