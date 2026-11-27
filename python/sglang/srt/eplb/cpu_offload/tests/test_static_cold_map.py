@@ -544,6 +544,7 @@ class TestStaticColdMap(unittest.TestCase):
                 enable_dp_attention=False,
                 attn_dp_size=1,
                 dp_size=1,
+                ep_join_mode=None,
                 moe_a2a_backend="none",
                 enable_waterfill=False,
                 enable_hierarchical_cache=False,
