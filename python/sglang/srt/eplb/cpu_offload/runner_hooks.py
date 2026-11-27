@@ -316,11 +316,13 @@ def validate_runner(runner):
 
 
 def _validate_bf16_static_cold_transport() -> None:
-    """The daemon rejects int8 activations for raw BF16 layers (error -40)."""
-    if os.environ.get("CPU_OFFLOAD_GPU_QUANT", "1") not in ("0", "false", "no", ""):
-        raise ValueError("BF16 静态冷专家要求 CPU_OFFLOAD_GPU_QUANT=0，CPU 端只收 BF16 激活")
+    """Reject int8 activations for raw BF16 layers unless the daemon converts weights to INT8."""
     from sglang.srt.eplb.cpu_offload.cuda_graph_offload import _env_bool
 
+    if _env_bool("CPU_OFFLOAD_RAW_BF16_INT8", False):
+        return
+    if os.environ.get("CPU_OFFLOAD_GPU_QUANT", "1") not in ("0", "false", "no", ""):
+        raise ValueError("BF16 静态冷专家要求 CPU_OFFLOAD_GPU_QUANT=0，CPU 端只收 BF16 激活")
     if _env_bool("CPU_OFFLOAD_DIRECT_IN", False):
         raise ValueError("BF16 静态冷专家不支持 CPU_OFFLOAD_DIRECT_IN，直写只传 int8 激活")
 

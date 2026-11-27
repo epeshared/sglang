@@ -208,19 +208,27 @@ class TestBf16Transport(unittest.TestCase):
             _validate_bf16_static_cold_transport as check,
         )
 
-        with patch.dict(os.environ, {"CPU_OFFLOAD_GPU_QUANT": "0", "CPU_OFFLOAD_DIRECT_IN": "0"}):
+        with patch.dict(
+            os.environ,
+            {"CPU_OFFLOAD_RAW_BF16_INT8": "0", "CPU_OFFLOAD_GPU_QUANT": "0", "CPU_OFFLOAD_DIRECT_IN": "0"},
+        ):
             check()
-        with patch.dict(os.environ, {"CPU_OFFLOAD_GPU_QUANT": "1"}):
+        with patch.dict(os.environ, {"CPU_OFFLOAD_RAW_BF16_INT8": "0", "CPU_OFFLOAD_GPU_QUANT": "1"}):
             with self.assertRaisesRegex(ValueError, "GPU_QUANT=0"):
                 check()
-        env = {"CPU_OFFLOAD_GPU_QUANT": "0", "CPU_OFFLOAD_DIRECT_IN": "1"}
+        env = {"CPU_OFFLOAD_RAW_BF16_INT8": "0", "CPU_OFFLOAD_GPU_QUANT": "0", "CPU_OFFLOAD_DIRECT_IN": "1"}
         with patch.dict(os.environ, env):
             with self.assertRaisesRegex(ValueError, "DIRECT_IN"):
                 check()
         os.environ.pop("CPU_OFFLOAD_GPU_QUANT", None)
-        with patch.dict(os.environ, {}, clear=False):
+        with patch.dict(os.environ, {"CPU_OFFLOAD_RAW_BF16_INT8": "0"}, clear=False):
             with self.assertRaisesRegex(ValueError, "GPU_QUANT=0"):
                 check()
+        with patch.dict(
+            os.environ,
+            {"CPU_OFFLOAD_RAW_BF16_INT8": "1", "CPU_OFFLOAD_GPU_QUANT": "1", "CPU_OFFLOAD_DIRECT_IN": "1"},
+        ):
+            check()
 
 
 if __name__ == "__main__":
