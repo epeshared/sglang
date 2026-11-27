@@ -200,6 +200,7 @@ def inplace_fused_experts(
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
     w2_block_shape: Optional[List[int]] = None,
+    config_num_experts: Optional[int] = None,
 ) -> None:
     fused_experts_impl(
         hidden_states,
@@ -235,6 +236,7 @@ def inplace_fused_experts(
         a1_q=a1_q,
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
         w2_block_shape=w2_block_shape,
+        config_num_experts=config_num_experts,
     )
 
 
@@ -273,6 +275,7 @@ def outplace_fused_experts(
     fuse_swiglu_interleaved: bool = False,
     no_combine_keep_router_weight: bool = False,
     w2_block_shape: Optional[List[int]] = None,
+    config_num_experts: Optional[int] = None,
 ) -> torch.Tensor:
     return fused_experts_impl(
         hidden_states,
@@ -309,6 +312,7 @@ def outplace_fused_experts(
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
         no_combine_keep_router_weight=no_combine_keep_router_weight,
         w2_block_shape=w2_block_shape,
+        config_num_experts=config_num_experts,
     )
 
 
@@ -375,6 +379,7 @@ def fused_experts(
             a1_q=a1_q,
             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
             w2_block_shape=w2_block_shape,
+            config_num_experts=moe_runner_config.num_local_experts,
         )
         return hidden_states
     else:
@@ -412,6 +417,7 @@ def fused_experts(
             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
             no_combine_keep_router_weight=moe_runner_config.no_combine_keep_router_weight,
             w2_block_shape=w2_block_shape,
+            config_num_experts=moe_runner_config.num_local_experts,
         )
 
 
@@ -466,6 +472,7 @@ def _prepare_fused_moe_run(
     per_channel_quant: bool,
     block_shape: Optional[List[int]],
     w2_block_shape: Optional[List[int]] = None,
+    config_num_experts: Optional[int] = None,
 ):
     """Resolve config, down_config, TMA flag, and aligned expert routing ids.
 
@@ -478,6 +485,15 @@ def _prepare_fused_moe_run(
 
     num_tokens = hidden_states.shape[0]
     E = w1.shape[0]
+    # Static cold-expert compaction shrinks w1/w2 dim 0 below the logical local
+    # expert count. Keep the uncompacted count for config lookup and the M <= E
+    # default heuristic so compacted ranks choose the same decode tiles as m=0,
+    # while moe_align_block_size below still uses the compacted physical E.
+    config_E = (
+        config_num_experts
+        if config_num_experts is not None and config_num_experts > E
+        else E
+    )
     config_dtype = get_config_dtype_str(
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
@@ -487,8 +503,8 @@ def _prepare_fused_moe_run(
     )
 
     config, (down_config, _) = try_get_optimal_moe_config(
-        w1.shape,
-        (w2.shape[0], w2.shape[1], w2.shape[2] - padded_size),
+        (config_E, w1.shape[1], w1.shape[2]),
+        (config_E, w2.shape[1], w2.shape[2] - padded_size),
         topk_ids.shape[1],
         config_dtype,
         num_tokens,
@@ -1172,6 +1188,7 @@ def fused_experts_impl(
     defer_sum: bool = False,
     no_combine_keep_router_weight: bool = False,
     w2_block_shape: Optional[List[int]] = None,
+    config_num_experts: Optional[int] = None,
 ):
     padded_size = padding_size
     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
@@ -1210,6 +1227,7 @@ def fused_experts_impl(
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
         w2_block_shape=w2_block_shape,
+        config_num_experts=config_num_experts,
     )
 
     return _fused_moe_kernel_sequence(

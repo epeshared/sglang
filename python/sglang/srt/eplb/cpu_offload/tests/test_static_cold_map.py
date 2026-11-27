@@ -442,3 +442,87 @@ class TestStaticColdMap(unittest.TestCase):
                 bad_ctx2 = begin_static_cold(rt, 0, hidden.clone(), ids, weights, capturing=False)
                 with self.assertRaisesRegex(RuntimeError, "预填充分块等待失败"):
                     commit_static_cold(bad_ctx2, torch.zeros_like(hidden))
+
+    def test_static_prefill_rows_defaults_by_precision(self):
+        import os
+        from unittest.mock import patch
+
+        from sglang.srt.eplb.cpu_offload.runner_hooks import _static_prefill_rows
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(_static_prefill_rows(), 1024)
+        with patch.dict(os.environ, {"CPU_OFFLOAD_RAW_BF16_INT8": "1"}, clear=True):
+            self.assertEqual(_static_prefill_rows(), 3072)
+        with patch.dict(
+            os.environ,
+            {"CPU_OFFLOAD_RAW_BF16_INT8": "1", "CPU_OFFLOAD_STATIC_PREFILL_ROWS": "512"},
+            clear=True,
+        ):
+            self.assertEqual(_static_prefill_rows(), 512)
+
+    def test_triton_prepare_keeps_uncompacted_num_experts_for_config(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+            _prepare_fused_moe_run,
+        )
+
+        align_calls = []
+
+        def fake_align(topk_ids, block_size, num_experts):
+            align_calls.append((block_size, num_experts))
+            return None, None, None
+
+        for compacted_e in (60, 56, 48, 32):
+            hidden = torch.zeros((64, 64), dtype=torch.bfloat16)
+            w1 = torch.zeros((compacted_e, 128, 64), dtype=torch.bfloat16)
+            w2 = torch.zeros((compacted_e, 64, 64), dtype=torch.bfloat16)
+            topk_ids = torch.zeros((64, 16), dtype=torch.int32)
+            with (
+                patch(
+                    "sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config.get_moe_configs",
+                    return_value=None,
+                ),
+                patch(
+                    "sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe.moe_align_block_size",
+                    side_effect=fake_align,
+                ),
+                patch(
+                    "sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe._moe_support_tma",
+                    return_value=False,
+                ),
+            ):
+                align_calls.clear()
+                cfg_fixed, *_ = _prepare_fused_moe_run(
+                    hidden,
+                    w1,
+                    w2,
+                    topk_ids,
+                    use_fp8_w8a8=False,
+                    use_int8_w8a8=False,
+                    use_int8_w8a16=False,
+                    use_int4_w4a16=False,
+                    per_channel_quant=False,
+                    block_shape=None,
+                    config_num_experts=64,
+                )
+                # M=64 <= config_E=64 stays on the small-M decode tile while
+                # alignment still uses the compacted physical expert count.
+                self.assertEqual(cfg_fixed["BLOCK_SIZE_M"], 16)
+                self.assertEqual(align_calls, [(16, compacted_e)])
+
+                align_calls.clear()
+                cfg_unfixed, *_ = _prepare_fused_moe_run(
+                    hidden,
+                    w1,
+                    w2,
+                    topk_ids,
+                    use_fp8_w8a8=False,
+                    use_int8_w8a8=False,
+                    use_int8_w8a16=False,
+                    use_int4_w4a16=False,
+                    per_channel_quant=False,
+                    block_shape=None,
+                )
+                self.assertEqual(cfg_unfixed["BLOCK_SIZE_M"], 64)
+                self.assertEqual(align_calls, [(64, compacted_e)])

@@ -22,9 +22,20 @@ def get_global_expert_location_metadata():
 
 
 def _static_prefill_rows() -> int:
-    # Arbitrary default; bf16 rows must fit the 16 MiB slot payload (about 1350 rows
-    # at hidden 3072), which RemoteMOE._submit_layout checks per request.
-    return int(os.environ.get("CPU_OFFLOAD_STATIC_PREFILL_ROWS", "1024"))
+    # INT8 GPU-quant payloads are ~4.85 KB/row (3072 rows = 14.56 MiB < 16 MiB),
+    # whereas raw BF16 is ~6.40 KB/row and stays at 1024 to fit the 16 MiB slot
+    # payload checked by RemoteMOE._submit_layout.
+    raw = os.environ.get("CPU_OFFLOAD_STATIC_PREFILL_ROWS")
+    if raw is not None:
+        return int(raw)
+    if os.environ.get("CPU_OFFLOAD_RAW_BF16_INT8", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return 3072
+    return 1024
 
 
 def decode_graph_capacity():

@@ -16,14 +16,16 @@ _PREFILL_TRACE = os.environ.get("CPU_OFFLOAD_PREFILL_TRACE", "").strip().lower()
     "yes",
     "on",
 )
-# Opt-in full-batch LUT compaction for eager prefill: filter hit rows across the
+# Full-batch LUT compaction for eager prefill: filter hit rows across the
 # whole chunk before splitting so sparse cold hits overlap with GPU hot experts
-# in a single CPU round-trip instead of N/chunk_rows serial chunks. Default off.
-_PREFILL_COMPACT = os.environ.get("CPU_OFFLOAD_PREFILL_COMPACT", "").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
+# in a single CPU round-trip instead of N/chunk_rows serial chunks. Default on
+# (set CPU_OFFLOAD_PREFILL_COMPACT=0 to opt out).
+_PREFILL_COMPACT = os.environ.get("CPU_OFFLOAD_PREFILL_COMPACT", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+    "",
 )
 _PREFILL_TRACE_FHS: dict[int, object] = {}
 _COMPACT_LOGGED_RANKS: set[int] = set()
