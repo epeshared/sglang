@@ -484,6 +484,12 @@ class TestStaticColdMap(unittest.TestCase):
                     return_value=None,
                 ),
                 patch(
+                    "sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config.get_exec",
+                    return_value=SimpleNamespace(
+                        deterministic=SimpleNamespace(enable_deterministic_inference=False)
+                    ),
+                ),
+                patch(
                     "sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe.moe_align_block_size",
                     side_effect=fake_align,
                 ),
