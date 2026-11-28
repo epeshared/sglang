@@ -558,3 +558,133 @@ class TestStaticColdMap(unittest.TestCase):
         _reject_unsupported_hyv4_flash(_cfg("decode", "fake"))
         with self.assertRaisesRegex(ValueError, "PD disaggregation"):
             _reject_unsupported_hyv4_flash(_cfg("decode", "mooncake"))
+
+    def _example_v2(self):
+        return {
+            "schema_version": 2,
+            "source": "joint:test",
+            "num_experts": 8,
+            "topk": 2,
+            "ep_size": 2,
+            "experts_per_rank": 4,
+            "num_layers": 3,
+            "total_cold_per_rank": 6,
+            "cold_per_rank_avg": 2.0,
+            "cold_per_rank_min": 1,
+            "cold_per_rank_max": 3,
+            "layers": [
+                {
+                    "layer_id": 0,
+                    "ranks": {
+                        "0": {
+                            "cold_global_experts": [0, 1],
+                            "kept_global_experts": [2, 3],
+                        },
+                        "1": {
+                            "cold_global_experts": [4, 5],
+                            "kept_global_experts": [6, 7],
+                        },
+                    },
+                },
+                {
+                    "layer_id": 1,
+                    "ranks": {
+                        "0": {
+                            "cold_global_experts": [2],
+                            "kept_global_experts": [0, 1, 3],
+                        },
+                        "1": {
+                            "cold_global_experts": [4, 6, 7],
+                            "kept_global_experts": [5],
+                        },
+                    },
+                },
+                {
+                    "layer_id": 2,
+                    "ranks": {
+                        "0": {
+                            "cold_global_experts": [0, 2, 3],
+                            "kept_global_experts": [1],
+                        },
+                        "1": {
+                            "cold_global_experts": [5],
+                            "kept_global_experts": [4, 6, 7],
+                        },
+                    },
+                },
+            ],
+        }
+
+    def test_schema_v2_variable_m_loads_and_reorders_layers(self):
+        data = self._example_v2()
+        data["layers"] = list(reversed(data["layers"]))
+        cold_map = self.load(data)
+        self.assertEqual(cold_map.schema_version, 2)
+        self.assertEqual(cold_map.num_layers, 3)
+        self.assertEqual(cold_map.experts_per_rank, 4)
+        self.assertEqual(cold_map.total_cold_for_rank(0), 6)
+        self.assertEqual(cold_map.total_cold_for_rank(1), 6)
+        self.assertEqual(cold_map.layers[1][0].cold, (2,))
+        self.assertEqual(cold_map.layers[1][1].cold, (4, 6, 7))
+        self.assertEqual(cold_map.layers[2][0].cold, (0, 2, 3))
+        self.assertEqual(cold_map.layers[2][1].cold, (5,))
+
+        # Optional summary metadata keys may be omitted cleanly.
+        minimal = self._example_v2()
+        for key in ("source", "cold_per_rank_avg", "cold_per_rank_min", "cold_per_rank_max"):
+            minimal.pop(key)
+        loaded_min = self.load(minimal)
+        self.assertEqual(loaded_min.schema_version, 2)
+        self.assertEqual(loaded_min.total_cold_for_rank(1), 6)
+
+    def test_schema_v2_rejects_unbalanced_or_invalid_partitions(self):
+        # 1) Unbalanced rank sums (rank 1 sums to 5 while rank 0 sums to 6).
+        bad_balance = self._example_v2()
+        bad_balance["layers"][1]["ranks"]["1"] = {
+            "cold_global_experts": [4, 6],
+            "kept_global_experts": [5, 7],
+        }
+        with self.assertRaisesRegex(ValueError, "total_cold_per_rank"):
+            self.load(bad_balance)
+
+        # 2) m = 0 or kept = 0 on a layer.
+        for cold, kept in (([], [0, 1, 2, 3]), ([0, 1, 2, 3], [])):
+            bad_bounds = self._example_v2()
+            bad_bounds["layers"][0]["ranks"]["0"] = {
+                "cold_global_experts": cold,
+                "kept_global_experts": kept,
+            }
+            with self.subTest(cold=cold, kept=kept), self.assertRaises(ValueError):
+                self.load(bad_bounds)
+
+        # 3) Duplicate, cross-rank ownership, or bool expert IDs.
+        for cold, kept in (
+            ([0, 0], [1, 2]),
+            ([4, 1], [2, 3]),
+            ([True, 1], [2, 3]),
+        ):
+            bad_ids = self._example_v2()
+            bad_ids["layers"][0]["ranks"]["0"] = {
+                "cold_global_experts": cold,
+                "kept_global_experts": kept,
+            }
+            with self.subTest(cold=cold), self.assertRaises(ValueError):
+                self.load(bad_ids)
+
+        # 4) Summary metadata mismatch.
+        for key, bad_val in (
+            ("cold_per_rank_min", 2),
+            ("cold_per_rank_max", 2),
+            ("cold_per_rank_avg", 2.5),
+        ):
+            bad_meta = self._example_v2()
+            bad_meta[key] = bad_val
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.load(bad_meta)
+
+        # 5) Invalid schema_version values including bool True.
+        for bad_ver in (0, 3, True, "2"):
+            bad_sv = self._example_v2()
+            bad_sv["schema_version"] = bad_ver
+            with self.subTest(schema_version=bad_ver), self.assertRaises(ValueError):
+                self.load(bad_sv)

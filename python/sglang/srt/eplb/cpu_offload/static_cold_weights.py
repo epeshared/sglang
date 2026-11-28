@@ -40,3 +40,28 @@ def compact_gpu_weights(
         len(partition.cold), dtype=torch.int32, device=device
     )
     return cold_lut
+
+
+def install_static_cold_luts(
+    layer, partition: ExpertPartition, device: torch.device
+) -> torch.Tensor:
+    """Install GPU hot-expert slot mapping on the dispatcher and return CPU cold LUT."""
+    n_experts = layer.dispatcher.num_experts
+    cold_lut = torch.full((n_experts,), -1, dtype=torch.int32, device=device)
+    if not partition.cold:
+        return cold_lut
+    for name in ("w13_weight_bias", "w13_bias", "w2_weight_bias", "w2_bias"):
+        if getattr(layer, name, None) is not None:
+            raise ValueError("Static cold offload only supports bias-free MoE experts")
+
+    kept_ids = torch.tensor(partition.kept, dtype=torch.long, device=device)
+    gpu_lut = torch.full_like(cold_lut, -1)
+    gpu_lut[kept_ids] = torch.arange(
+        len(partition.kept), dtype=torch.int32, device=device
+    )
+    layer.dispatcher.local_expert_mapping = gpu_lut
+    cold_ids = torch.tensor(partition.cold, dtype=torch.long, device=device)
+    cold_lut[cold_ids] = torch.arange(
+        len(partition.cold), dtype=torch.int32, device=device
+    )
+    return cold_lut

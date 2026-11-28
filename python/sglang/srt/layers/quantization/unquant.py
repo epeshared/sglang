@@ -1294,6 +1294,26 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # dims. Every other device allocates plainly, exactly as before.
         pad_ld_for_xpu = _use_xpu_moe_ld_padding()
 
+        if (
+            not pad_ld_for_xpu
+            and not self.with_bias
+            and get_exec().moe.cpu_offload_static_cold_map
+        ):
+            from sglang.srt.eplb.cpu_offload.static_cold_bf16 import (
+                maybe_create_prepruned_bf16_weights,
+            )
+
+            if maybe_create_prepruned_bf16_weights(
+                layer,
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                intermediate_size_per_partition=intermediate_size_per_partition,
+                params_dtype=params_dtype,
+                extra_weight_attrs=extra_weight_attrs,
+                set_weight_attrs_fn=set_weight_attrs,
+            ):
+                return
+
         # Fused gate_up_proj (column parallel)
         w13_up_dim = (
             2 * intermediate_size_per_partition

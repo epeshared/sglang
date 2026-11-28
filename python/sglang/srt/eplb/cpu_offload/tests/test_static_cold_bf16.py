@@ -201,6 +201,477 @@ class TestBf16StaticColdHook(unittest.TestCase):
             self._run(layer, runtime)
         self.assertEqual(uploads, [])
 
+    def test_variable_m_across_layers_on_one_rank(self):
+        from sglang.srt.eplb.cpu_offload.static_cold_map import (
+            ExpertPartition,
+            StaticColdMap,
+        )
+
+        # Schema v2: rank 1 has m=1 on layer 0 and m=3 on layer 1 (equal rank sum=4).
+        cold_map = StaticColdMap(
+            8,
+            2,
+            2,
+            (
+                (ExpertPartition((0, 1, 2), (3,)), ExpertPartition((6,), (4, 5, 7))),
+                (ExpertPartition((1,), (0, 2, 3)), ExpertPartition((7, 4, 5), (6,))),
+            ),
+            schema_version=2,
+        )
+        uploads = []
+        engine = SimpleNamespace(
+            init_runtime=lambda: None,
+            register_bf16_layer=lambda spec, **kw: uploads.append((spec, kw)),
+            has_layer=lambda _: True,
+        )
+        runtime = SimpleNamespace(
+            static_cold_map=cold_map,
+            is_active_locally=lambda: True,
+            local_rank=1,
+            engine=engine,
+            static_cold_luts={},
+        )
+        e, h, i = 4, 8, 4
+        for layer_id, exp_cold, exp_kept in (
+            (0, [6.0], [4.0, 5.0, 7.0]),
+            (1, [7.0, 4.0, 5.0], [6.0]),
+        ):
+            base = (torch.arange(4, 8, dtype=torch.bfloat16) + layer_id * 10)[:, None, None]
+            layer = SimpleNamespace(
+                layer_id=layer_id,
+                is_draft=False,
+                num_local_experts=e,
+                moe_ep_rank=1,
+                num_fused_shared_experts=0,
+                hidden_size=h,
+                intermediate_size_per_partition=i,
+                moe_runner_config=SimpleNamespace(
+                    top_k=2, swiglu_limit=7.0, activation="silu", gemm1_alpha=None
+                ),
+                dispatcher=SimpleNamespace(num_experts=8, local_expert_mapping=None),
+                w13_weight=torch.nn.Parameter(
+                    base.expand(e, 2 * i, h).clone(), requires_grad=False
+                ),
+                w2_weight=torch.nn.Parameter(
+                    base.expand(e, h, i).clone(), requires_grad=False
+                ),
+            )
+            self.assertTrue(self._run(layer, runtime))
+            spec, kw = uploads[-1]
+            self.assertEqual(spec.layer_id, layer_id)
+            self.assertEqual(spec.num_experts, len(exp_cold))
+            self.assertEqual(
+                kw["gate_up"][:, 0, 0].tolist(),
+                [v + layer_id * 10 for v in exp_cold],
+            )
+            self.assertEqual(
+                layer.w13_weight[:, 0, 0].tolist(),
+                [v + layer_id * 10 for v in exp_kept],
+            )
+            self.assertEqual(layer.w2_weight.shape[0], len(exp_kept))
+
+
+class _FakePrepruneMoELayer(torch.nn.Module):
+    """Minimal FusedMoE double exposing the weight_loader contract."""
+
+    def __init__(self, *, layer_id: int, ep_rank: int, num_local: int, hidden: int, inter: int):
+        super().__init__()
+        self.layer_id = layer_id
+        self.is_draft = False
+        self.moe_ep_rank = ep_rank
+        self.num_local_experts = num_local
+        self.num_fused_shared_experts = 0
+        self.use_flashinfer_trtllm_moe = False
+        self.hidden_size = hidden
+        self.intermediate_size_per_partition = inter
+        self.moe_runner_config = SimpleNamespace(
+            num_experts=num_local * 2,
+            num_local_experts=num_local,
+            top_k=2,
+            swiglu_limit=7.0,
+            activation="silu",
+            gemm1_alpha=None,
+            is_gated=True,
+        )
+        self.dispatcher = SimpleNamespace(
+            num_experts=num_local * 2, local_expert_mapping=None
+        )
+
+    def _weight_loader_expert_ids(self, param, expert_id):
+        start = self.moe_ep_rank * self.num_local_experts
+        if start <= expert_id < start + self.num_local_experts:
+            yield expert_id - start
+
+    def _weight_loader_impl(self, param, loaded_weight, weight_name, shard_id, expert_id):
+        expert_data = param.data[expert_id]
+        if shard_id == "w1":
+            half = expert_data.shape[0] // 2
+            expert_data[:half].copy_(loaded_weight)
+        elif shard_id == "w3":
+            half = expert_data.shape[0] // 2
+            expert_data[half:].copy_(loaded_weight)
+        elif shard_id == "w2":
+            expert_data.copy_(loaded_weight)
+        else:
+            raise ValueError(f"unexpected shard_id {shard_id}")
+
+    def weight_loader(self, param, loaded_weight, weight_name, shard_id, expert_id):
+        for local_id in self._weight_loader_expert_ids(param, expert_id):
+            self._weight_loader_impl(param, loaded_weight, weight_name, shard_id, local_id)
+
+    def weight_loader_fused(self, param, loaded_weight, weight_name, shard_id):
+        raise AssertionError("fused loader should not be pre-pruned")
+
+
+class TestBf16PreprunedWeightLoad(unittest.TestCase):
+    def _make_runtime(self, cold_map, rank=1):
+        uploads = []
+        engine = SimpleNamespace(
+            init_runtime=lambda: None,
+            register_bf16_layer=lambda spec, **kw: uploads.append((spec, kw)),
+            has_layer=lambda _: True,
+        )
+        runtime = SimpleNamespace(
+            static_cold_map=cold_map,
+            is_active_locally=lambda: True,
+            local_rank=rank,
+            engine=engine,
+            static_cold_luts={},
+        )
+        return runtime, uploads
+
+    def test_prepruned_load_matches_full_weights_bit_for_bit_and_frees_staging(self):
+        import gc
+        import weakref
+
+        from sglang.srt.eplb.cpu_offload import static_cold_bf16
+        from sglang.srt.eplb.cpu_offload.static_cold_map import (
+            ExpertPartition,
+            StaticColdMap,
+        )
+
+        # Variable m across layers on rank 1 with non-sorted cold/kept order.
+        cold_map = StaticColdMap(
+            8,
+            2,
+            2,
+            (
+                (ExpertPartition((0, 1), (2, 3)), ExpertPartition((6, 4), (7, 5))),
+                (ExpertPartition((0, 2, 3), (1,)), ExpertPartition((5,), (4, 6, 7))),
+            ),
+            schema_version=2,
+        )
+        runtime, uploads = self._make_runtime(cold_map, rank=1)
+        hidden, inter = 8, 4
+
+        gen = torch.Generator().manual_seed(42)
+        for layer_id in (0, 1):
+            partition = cold_map.layers[layer_id][1]
+            full_w13 = torch.randn(
+                (8, 2 * inter, hidden), generator=gen, dtype=torch.bfloat16
+            )
+            full_w2 = torch.randn(
+                (8, hidden, inter), generator=gen, dtype=torch.bfloat16
+            )
+            layer = _FakePrepruneMoELayer(
+                layer_id=layer_id, ep_rank=1, num_local=4, hidden=hidden, inter=inter
+            )
+
+            with patch(
+                "sglang.srt.eplb.cpu_offload.get_cpu_offload_runtime",
+                return_value=runtime,
+            ):
+                created = static_cold_bf16.maybe_create_prepruned_bf16_weights(
+                    layer,
+                    num_experts=4,
+                    hidden_size=hidden,
+                    intermediate_size_per_partition=inter,
+                    params_dtype=torch.bfloat16,
+                    extra_weight_attrs={"weight_loader": layer.weight_loader},
+                )
+            self.assertTrue(created)
+            # GPU weights are created directly at [len(kept), ...], never [num_local, ...].
+            self.assertEqual(
+                tuple(layer.w13_weight.shape), (len(partition.kept), 2 * inter, hidden)
+            )
+            self.assertEqual(
+                tuple(layer.w2_weight.shape), (len(partition.kept), hidden, inter)
+            )
+            # CPU staging tensors stay outside module parameters / state_dict.
+            self.assertEqual(set(layer.state_dict()), {"w13_weight", "w2_weight"})
+            self.assertEqual(layer._static_cold_preprune.cpu_w13_param.device.type, "cpu")
+            self.assertEqual(layer._static_cold_preprune.cpu_w2_param.device.type, "cpu")
+            w13_ptr_before = layer.w13_weight.data_ptr()
+            w2_ptr_before = layer.w2_weight.data_ptr()
+            cpu_w13_ref = weakref.ref(layer._static_cold_preprune.cpu_w13_param.data)
+            cpu_w2_ref = weakref.ref(layer._static_cold_preprune.cpu_w2_param.data)
+
+            # Simulate DeepSeek stacked expert loader across all 8 global experts.
+            for expert_id in range(8):
+                gate, up = full_w13[expert_id].chunk(2, dim=0)
+                layer.w13_weight.weight_loader(
+                    layer.w13_weight,
+                    gate,
+                    f"model.layers.{layer_id}.mlp.experts.w13_weight",
+                    shard_id="w1",
+                    expert_id=expert_id,
+                )
+                layer.w13_weight.weight_loader(
+                    layer.w13_weight,
+                    up,
+                    f"model.layers.{layer_id}.mlp.experts.w13_weight",
+                    shard_id="w3",
+                    expert_id=expert_id,
+                )
+                layer.w2_weight.weight_loader(
+                    layer.w2_weight,
+                    full_w2[expert_id],
+                    f"model.layers.{layer_id}.mlp.experts.w2_weight",
+                    shard_id="w2",
+                    expert_id=expert_id,
+                )
+
+            with (
+                patch(
+                    "sglang.srt.eplb.cpu_offload.get_cpu_offload_runtime",
+                    return_value=runtime,
+                ),
+                patch(
+                    "sglang.srt.eplb.cpu_offload.model_load_hook._assert_expert_block_sources_agree"
+                ),
+            ):
+                self.assertTrue(static_cold_bf16.maybe_offload_bf16_static_cold(layer))
+
+            # Zero GPU reallocation during post-load hook.
+            self.assertEqual(layer.w13_weight.data_ptr(), w13_ptr_before)
+            self.assertEqual(layer.w2_weight.data_ptr(), w2_ptr_before)
+            self.assertFalse(hasattr(layer, "_static_cold_preprune"))
+
+            # Bit-for-bit equality for GPU hot weights and CPU cold weights.
+            spec, kw = uploads[-1]
+            self.assertEqual(spec.num_experts, len(partition.cold))
+            expected_gpu_w13 = full_w13[list(partition.kept)]
+            expected_gpu_w2 = full_w2[list(partition.kept)]
+            expected_cpu_w13 = full_w13[list(partition.cold)]
+            expected_cpu_w2 = full_w2[list(partition.cold)]
+            self.assertTrue(torch.equal(layer.w13_weight.data, expected_gpu_w13))
+            self.assertTrue(torch.equal(layer.w2_weight.data, expected_gpu_w2))
+            self.assertTrue(torch.equal(kw["gate_up"], expected_cpu_w13))
+            self.assertTrue(torch.equal(kw["down"], expected_cpu_w2))
+
+            # Verify exact LUTs in partition order.
+            expected_cold_lut = [-1] * 8
+            for idx, e in enumerate(partition.cold):
+                expected_cold_lut[e] = idx
+            expected_gpu_lut = [-1] * 8
+            for idx, e in enumerate(partition.kept):
+                expected_gpu_lut[e] = idx
+            self.assertEqual(runtime.static_cold_luts[layer_id].tolist(), expected_cold_lut)
+            self.assertEqual(
+                layer.dispatcher.local_expert_mapping.tolist(), expected_gpu_lut
+            )
+
+            # Confirm staging RAM is genuinely collectable (no closure leak).
+            uploads.clear()
+            del kw, spec
+            gc.collect()
+            self.assertIsNone(cpu_w13_ref())
+            self.assertIsNone(cpu_w2_ref())
+
+            # Reloading after staging release fails loudly.
+            with self.assertRaisesRegex(RuntimeError, "already released"):
+                layer.w2_weight.weight_loader(
+                    layer.w2_weight,
+                    full_w2[4],
+                    "w2_weight",
+                    shard_id="w2",
+                    expert_id=4,
+                )
+
+    def test_prepruned_skips_when_zero_cold_or_ineligible_or_opt_out(self):
+        from sglang.srt.eplb.cpu_offload import static_cold_bf16
+        from sglang.srt.eplb.cpu_offload.static_cold_map import (
+            ExpertPartition,
+            StaticColdMap,
+        )
+
+        zero_map = StaticColdMap(
+            8, 2, 2, ((ExpertPartition((), (0, 1, 2, 3)), ExpertPartition((), (4, 5, 6, 7))),)
+        )
+        non_zero_map = StaticColdMap(
+            8, 2, 2, ((ExpertPartition((0,), (1, 2, 3)), ExpertPartition((6,), (4, 5, 7))),)
+        )
+        rt_zero, _ = self._make_runtime(zero_map, rank=1)
+        rt_active, _ = self._make_runtime(non_zero_map, rank=1)
+
+        def _call(layer, runtime, *, dtype=torch.bfloat16, loader=None, env=None):
+            attrs = {"weight_loader": loader or layer.weight_loader}
+            with (
+                patch(
+                    "sglang.srt.eplb.cpu_offload.get_cpu_offload_runtime",
+                    return_value=runtime,
+                ),
+                patch.dict(os.environ, env or {}, clear=False),
+            ):
+                return static_cold_bf16.maybe_create_prepruned_bf16_weights(
+                    layer,
+                    num_experts=4,
+                    hidden_size=8,
+                    intermediate_size_per_partition=4,
+                    params_dtype=dtype,
+                    extra_weight_attrs=attrs,
+                )
+
+        # m=0 stays untouched.
+        layer = _FakePrepruneMoELayer(layer_id=0, ep_rank=1, num_local=4, hidden=8, inter=4)
+        self.assertFalse(_call(layer, rt_zero))
+        self.assertFalse(hasattr(layer, "_static_cold_preprune"))
+
+        # --no-offload (runtime is None) stays untouched.
+        self.assertFalse(_call(layer, None))
+
+        # Non-BF16, fused loader, draft, and env opt-out all decline pre-pruning.
+        self.assertFalse(_call(layer, rt_active, dtype=torch.float16))
+        self.assertFalse(_call(layer, rt_active, loader=layer.weight_loader_fused))
+        self.assertFalse(
+            _call(layer, rt_active, env={"CPU_OFFLOAD_PREPRUNE_BF16": "0"})
+        )
+        layer.is_draft = True
+        self.assertFalse(_call(layer, rt_active))
+
+    def test_prepruned_diag_layer_err_retains_reference_and_frees_staging(self):
+        from sglang.srt.eplb.cpu_offload import static_cold_bf16
+        from sglang.srt.eplb.cpu_offload.static_cold_map import (
+            ExpertPartition,
+            StaticColdMap,
+        )
+
+        cold_map = StaticColdMap(
+            8, 2, 2, ((ExpertPartition((0,), (1, 2, 3)), ExpertPartition((6, 4), (5, 7))),)
+        )
+        runtime, uploads = self._make_runtime(cold_map, rank=1)
+        layer = _FakePrepruneMoELayer(layer_id=0, ep_rank=1, num_local=4, hidden=8, inter=4)
+
+        with patch(
+            "sglang.srt.eplb.cpu_offload.get_cpu_offload_runtime", return_value=runtime
+        ):
+            self.assertTrue(
+                static_cold_bf16.maybe_create_prepruned_bf16_weights(
+                    layer,
+                    num_experts=4,
+                    hidden_size=8,
+                    intermediate_size_per_partition=4,
+                    params_dtype=torch.bfloat16,
+                    extra_weight_attrs={"weight_loader": layer.weight_loader},
+                )
+            )
+        full_w13 = torch.arange(8 * 8 * 8, dtype=torch.bfloat16).reshape(8, 8, 8)
+        full_w2 = torch.arange(8 * 8 * 4, dtype=torch.bfloat16).reshape(8, 8, 4)
+        for e in range(8):
+            g, u = full_w13[e].chunk(2, dim=0)
+            layer.w13_weight.weight_loader(layer.w13_weight, g, "w13_weight", "w1", e)
+            layer.w13_weight.weight_loader(layer.w13_weight, u, "w13_weight", "w3", e)
+            layer.w2_weight.weight_loader(layer.w2_weight, full_w2[e], "w2_weight", "w2", e)
+
+        with (
+            patch(
+                "sglang.srt.eplb.cpu_offload.get_cpu_offload_runtime",
+                return_value=runtime,
+            ),
+            patch(
+                "sglang.srt.eplb.cpu_offload.model_load_hook._assert_expert_block_sources_agree"
+            ),
+            patch("sglang.srt.eplb.cpu_offload.layer_hooks.DIAG_LAYER_ERR", True),
+        ):
+            self.assertTrue(static_cold_bf16.maybe_offload_bf16_static_cold(layer))
+
+        self.assertFalse(hasattr(layer, "_static_cold_preprune"))
+        self.assertTrue(
+            torch.equal(layer._cpu_offload_cold_reference.gate_up, full_w13[[6, 4]])
+        )
+        self.assertTrue(
+            torch.equal(layer._cpu_offload_cold_reference.down, full_w2[[6, 4]])
+        )
+        self.assertTrue(torch.equal(uploads[0][1]["gate_up"], full_w13[[6, 4]]))
+
+    def test_unquant_create_weights_hook_preprunes_and_falls_back(self):
+        from sglang.srt.eplb.cpu_offload.static_cold_map import (
+            ExpertPartition,
+            StaticColdMap,
+        )
+        from sglang.srt.layers.quantization import unquant
+
+        cold_map = StaticColdMap(
+            8, 2, 2, ((ExpertPartition((0,), (1, 2, 3)), ExpertPartition((6, 4), (5, 7))),)
+        )
+        runtime, _ = self._make_runtime(cold_map, rank=1)
+        method = unquant.UnquantizedFusedMoEMethod.__new__(
+            unquant.UnquantizedFusedMoEMethod
+        )
+
+        # 1) Static cold map configured -> UnquantizedFusedMoEMethod.create_weights pre-prunes.
+        layer_pre = _FakePrepruneMoELayer(
+            layer_id=0, ep_rank=1, num_local=4, hidden=8, inter=4
+        )
+        with (
+            patch(
+                "sglang.srt.layers.quantization.unquant._use_xpu_moe_ld_padding",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.unquant.get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(cpu_offload_static_cold_map="cold.json")
+                ),
+            ),
+            patch(
+                "sglang.srt.eplb.cpu_offload.get_cpu_offload_runtime",
+                return_value=runtime,
+            ),
+        ):
+            method.create_weights(
+                layer=layer_pre,
+                num_experts=4,
+                hidden_size=8,
+                intermediate_size_per_partition=4,
+                params_dtype=torch.bfloat16,
+                with_bias=False,
+                weight_loader=layer_pre.weight_loader,
+            )
+        self.assertEqual(tuple(layer_pre.w13_weight.shape), (2, 8, 8))
+        self.assertEqual(tuple(layer_pre.w2_weight.shape), (2, 8, 4))
+        self.assertTrue(hasattr(layer_pre, "_static_cold_preprune"))
+
+        # 2) --no-offload (cpu_offload_static_cold_map is None) -> full [4, ...] weights.
+        layer_full = _FakePrepruneMoELayer(
+            layer_id=0, ep_rank=1, num_local=4, hidden=8, inter=4
+        )
+        with (
+            patch(
+                "sglang.srt.layers.quantization.unquant._use_xpu_moe_ld_padding",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.unquant.get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(cpu_offload_static_cold_map=None)
+                ),
+            ),
+        ):
+            method.create_weights(
+                layer=layer_full,
+                num_experts=4,
+                hidden_size=8,
+                intermediate_size_per_partition=4,
+                params_dtype=torch.bfloat16,
+                with_bias=False,
+                weight_loader=layer_full.weight_loader,
+            )
+        self.assertEqual(tuple(layer_full.w13_weight.shape), (4, 8, 8))
+        self.assertEqual(tuple(layer_full.w2_weight.shape), (4, 8, 4))
+        self.assertFalse(hasattr(layer_full, "_static_cold_preprune"))
+        self.assertEqual(layer_full.w13_weight.weight_loader, layer_full.weight_loader)
+
 
 class TestBf16Transport(unittest.TestCase):
     def test_int8_activation_paths_rejected(self):
