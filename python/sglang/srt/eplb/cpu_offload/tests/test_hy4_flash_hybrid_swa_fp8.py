@@ -332,7 +332,8 @@ class TestHy4FlashHybridSWAFp8(unittest.TestCase):
 
         hf_cfg = HYV4FlashTextConfig(layer_types=_hy4_flash_hybrid_layer_types())
         hf_cfg.architectures = ["HYV4FlashForConditionalGeneration"]
-        platform = types.SimpleNamespace(is_hip=False)
+        platform = types.SimpleNamespace(is_hip=False, is_npu=False, is_xpu=False)
+        model_cfg = types.SimpleNamespace(hf_config=hf_cfg)
 
         def make_view(kv_dtype, prefill_be, decode_be):
             return types.SimpleNamespace(
@@ -345,8 +346,8 @@ class TestHy4FlashHybridSWAFp8(unittest.TestCase):
 
         with (
             patch(
-                "sglang.srt.arg_groups.overrides.get_hf_config_cached",
-                return_value=hf_cfg,
+                "sglang.srt.arg_groups.overrides.model_config_of",
+                return_value=model_cfg,
             ),
             patch(
                 "sglang.srt.arg_groups.overrides.get_platform",
