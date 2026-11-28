@@ -28,11 +28,24 @@ def validate_sparse_mla_sink_backend(sinks, backend, dcp_size, shards_index_k):
         raise NotImplementedError("Triton attention sinks do not support DCP")
 
 
+_SUPPORTED_SINK_KV_DTYPES = (
+    torch.bfloat16,
+    torch.uint8,
+    torch.float8_e4m3fn,
+    torch.float8_e4m3fnuz,
+)
+
+
 def validate_sparse_mla_sinks(q_nope, q_rope, kv, sinks):
     if sinks is None:
         return
-    if any(t.dtype != torch.bfloat16 for t in (q_nope, q_rope, kv)):
-        raise ValueError("Triton sparse MLA sinks require BF16 query and KV tensors")
+    if q_nope.dtype != torch.bfloat16 or q_rope.dtype != torch.bfloat16:
+        raise ValueError("Triton sparse MLA sinks require BF16 query tensors")
+    if kv.dtype not in _SUPPORTED_SINK_KV_DTYPES:
+        raise ValueError(
+            "Triton sparse MLA sinks require BF16 or FP8/uint8 KV tensors, "
+            f"got {kv.dtype}"
+        )
     if (
         sinks.shape != (q_nope.shape[1],)
         or sinks.dtype != torch.float32

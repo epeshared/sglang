@@ -830,18 +830,20 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
         if model_config.attention_arch == AttentionArch.MLA:
             # MLA pool sizing uses latent dimensions rather than MHA heads.
+            from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+                fp8_ds_mla_row_width,
+            )
             from sglang.srt.mem_cache.kv_cache_configurator import (
                 calculate_mla_kv_cache_dim,
             )
 
-            self._full_per_token = (
-                calculate_mla_kv_cache_dim(
-                    model_config=model_config,
-                    kv_cache_dtype=kv_cache_dtype,
-                )
-                * kv_size
+            full_kv_cache_dim = calculate_mla_kv_cache_dim(
+                model_config=model_config,
+                kv_cache_dtype=kv_cache_dtype,
             )
-            if is_deepseek_dsa(model_config.hf_config):
+            self._full_per_token = full_kv_cache_dim * kv_size
+            is_dsa = is_deepseek_dsa(model_config.hf_config)
+            if is_dsa:
                 index_head_dim = get_dsa_index_head_dim(model_config.hf_config)
                 index_elements = ceil_div(
                     DSATokenToKVPool.index_bytes_per_token_for(
@@ -852,9 +854,32 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 self._full_per_token += index_elements * torch._utils._element_size(
                     DSATokenToKVPool.index_k_with_scale_buffer_dtype
                 )
-            self._swa_per_token = (
-                model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
-            ) * kv_size
+                # Hy4-Flash compressed IndexPool lazily allocates a BF16 raw-key
+                # buffer sized to the full pool per DSA layer; budget it here so
+                # high-capacity hybrid SWA + FP8 pools do not OOM on first forward.
+                if getattr(
+                    model_config.hf_text_config, "use_compressed_indexer", False
+                ):
+                    self._full_per_token += (
+                        index_head_dim * torch._utils._element_size(torch.bfloat16)
+                    )
+            if (
+                is_dsa
+                and kv_cache_dtype == torch.float8_e4m3fn
+                and full_kv_cache_dim
+                != model_config.kv_lora_rank + model_config.qk_rope_head_dim
+                and model_config.swa_kv_lora_rank % DSATokenToKVPool.quant_block_size
+                == 0
+            ):
+                swa_kv_cache_dim = fp8_ds_mla_row_width(
+                    model_config.swa_kv_lora_rank,
+                    model_config.swa_qk_rope_head_dim,
+                )
+            else:
+                swa_kv_cache_dim = (
+                    model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+                )
+            self._swa_per_token = swa_kv_cache_dim * kv_size
         else:
             # Full layer per-token memory (bytes)
             self._full_per_token = (

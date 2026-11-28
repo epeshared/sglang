@@ -3008,12 +3008,16 @@ def _is_listed_hybrid_swa_model(
         "InklingForConditionalGeneration",
         "InklingForConditionalGenerationMTP",
         "UnlimitedOCRForCausalLM",
+        "HYV4FlashForConditionalGeneration",
     }
     if any(arch in hybrid_swa_archs for arch in model_architectures):
-        if "BeamForCausalLM" in model_architectures and hf_text_config is not None:
+        if (
+            "BeamForCausalLM" in model_architectures
+            or "HYV4FlashForConditionalGeneration" in model_architectures
+        ) and hf_text_config is not None:
             # A schedule without sliding layers uses the ordinary KV pool; the
             # SWA pool also serves all-sliding schedules.
-            return "sliding_attention" in hf_text_config.layer_types
+            return "sliding_attention" in getattr(hf_text_config, "layer_types", ())
         # Only treat Laguna as hybrid SWA when it actually has a sliding window.
         if (
             "LagunaForCausalLM" in model_architectures
@@ -3130,6 +3134,16 @@ def get_hybrid_layer_ids(
     elif "UnlimitedOCRForCausalLM" in model_architectures:
         swa_attention_layer_ids = list(range(num_hidden_layers))
         full_attention_layer_ids = []
+    elif "HYV4FlashForConditionalGeneration" in model_architectures:
+        layer_types = list(getattr(hf_text_config, "layer_types", ()))[
+            :num_hidden_layers
+        ]
+        swa_attention_layer_ids = [
+            i for i, kind in enumerate(layer_types) if kind == "sliding_attention"
+        ]
+        full_attention_layer_ids = [
+            i for i, kind in enumerate(layer_types) if kind != "sliding_attention"
+        ]
     elif "MuseSparkForConditionalGeneration" in model_architectures:
         swa_attention_layer_ids = [
             i

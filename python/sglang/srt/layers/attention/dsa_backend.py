@@ -138,8 +138,9 @@ from sglang.srt.layers.dcp.layout import (
     get_dcp_lens,
 )
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import (
@@ -465,6 +466,8 @@ class DSAMetadata:
     pooled_topk_v2_plan: Optional[torch.Tensor] = None
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
+    # Pre-translated full->SWA write targets for hybrid DSA/SWA KV pools.
+    swa_out_cache_loc: Optional[torch.Tensor] = None
 
 
 @torch.compile
@@ -859,6 +862,9 @@ class DeepseekSparseAttnBackend(
         assert model_runner.req_to_token_pool is not None
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
+        self.use_sliding_window_kv_pool = isinstance(
+            self.token_to_kv_pool, BaseSWAKVPool
+        )
         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
         self.hisparse_coordinator = model_runner.hisparse_coordinator
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
@@ -868,10 +874,12 @@ class DeepseekSparseAttnBackend(
 
         self.use_mha: bool = False
         # Dense MHA expands prefix KV outside the DSA metadata path. Keep
-        # sharded prefill on the sparse kernels with explicit scratch addresses.
+        # sharded prefill and hybrid SWA pools on the sparse MLA path.
         self.supports_mha_one_shot: bool = (
-            self.attn_dcp_size == 1 or self.dsa_shards_index_k
-        ) and self._kv_shard_pool is None
+            (self.attn_dcp_size == 1 or self.dsa_shards_index_k)
+            and self._kv_shard_pool is None
+            and not self.use_sliding_window_kv_pool
+        )
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
         if (
@@ -1574,6 +1582,49 @@ class DeepseekSparseAttnBackend(
         )
         return page_table[:, strided_indices] // page_size
 
+    def _resolve_swa_write_locations(
+        self,
+        forward_batch: Optional[ForwardBatch],
+        out_cache_loc: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        if not self.use_sliding_window_kv_pool or out_cache_loc is None:
+            return None
+        if self.runner_ids is not None and self.runner_ids.is_translating:
+            if forward_batch is None:
+                return None
+            return self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
+        return self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc)
+
+    def _write_loc_for_layer(
+        self,
+        forward_batch: ForwardBatch,
+        layer: RadixAttention,
+        metadata: DSAMetadata,
+    ) -> KVWriteLoc:
+        window_locs = (
+            window_write_locs(self.runner_ids, metadata.swa_out_cache_loc)
+            if self.use_sliding_window_kv_pool
+            else None
+        )
+        return KVWriteLoc.for_layer(forward_batch, layer, window_locs=window_locs)
+
+    def _translate_page_table_for_layer(
+        self,
+        layer: RadixAttention,
+        page_table_1: torch.Tensor,
+        *,
+        is_ragged: bool = False,
+    ) -> torch.Tensor:
+        if (
+            not self.use_sliding_window_kv_pool
+            or is_ragged
+            or self.kv_layers.layer(layer.layer_id).owner
+        ):
+            return page_table_1
+        return self.token_to_kv_pool.translate_loc_from_full_to_swa(page_table_1).to(
+            torch.int32
+        )
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -1591,6 +1642,8 @@ class DeepseekSparseAttnBackend(
             spec_info=forward_batch.spec_info,
             out_cache_loc=getattr(forward_batch, "out_cache_loc", None),
             actual_forward_mode=getattr(forward_batch, "actual_forward_mode", None),
+            forward_batch=forward_batch,
+            in_capture=in_capture,
         )
 
         self.init_kernel_metadata(forward_batch)
@@ -1966,6 +2019,9 @@ class DeepseekSparseAttnBackend(
             dcp_topk_length=self._dcp_topk_length_buffer(
                 forward_batch.forward_mode, seqlens_expanded
             ),
+            swa_out_cache_loc=self._resolve_swa_write_locations(
+                forward_batch, getattr(forward_batch, "out_cache_loc", None)
+            ),
         )
         metadata = self._init_kpool_metadata(
             metadata,
@@ -2151,6 +2207,11 @@ class DeepseekSparseAttnBackend(
                 else None
             ),
             "page_table": page_table,
+            "swa_out_cache_loc": (
+                torch.zeros(max_num_tokens, dtype=torch.int64, device=self.device)
+                if self.use_sliding_window_kv_pool
+                else None
+            ),
         }
 
         # Sized by query rows, not requests: target verify captures
@@ -2322,6 +2383,14 @@ class DeepseekSparseAttnBackend(
                 self, forward_mode, cache_seqlens_int32, seqlens_expanded, bs
             )
 
+        swa_out_cache_loc = None
+        if self.use_sliding_window_kv_pool:
+            swa_out_cache_loc = self.decode_cuda_graph_metadata["swa_out_cache_loc"][
+                :real_rows
+            ]
+            # Capture batches always route writes to dummy slot 0.
+            swa_out_cache_loc.zero_()
+
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
@@ -2343,6 +2412,7 @@ class DeepseekSparseAttnBackend(
             dcp_topk_length=self._dcp_topk_length_buffer(
                 forward_mode, seqlens_expanded
             ),
+            swa_out_cache_loc=swa_out_cache_loc,
         )
         metadata = self._init_kpool_metadata_capture(metadata, bs, forward_mode)
         self.decode_cuda_graph_metadata[bs] = metadata
@@ -2358,6 +2428,8 @@ class DeepseekSparseAttnBackend(
         spec_info: Optional[SpecInput],
         out_cache_loc: Optional[torch.Tensor] = None,
         actual_forward_mode: Optional[ForwardMode] = None,
+        forward_batch: Optional[ForwardBatch] = None,
+        in_capture: bool = False,
     ):
         """Shared capture+replay body for the cuda-graph init path.
 
@@ -2685,6 +2757,19 @@ class DeepseekSparseAttnBackend(
                 )
             )
 
+        if self.use_sliding_window_kv_pool and metadata.swa_out_cache_loc is not None:
+            if in_capture:
+                metadata.swa_out_cache_loc.zero_()
+            elif out_cache_loc is not None:
+                swa_loc = self._resolve_swa_write_locations(
+                    forward_batch, out_cache_loc
+                )
+                if swa_loc is not None:
+                    n = min(swa_loc.shape[0], metadata.swa_out_cache_loc.shape[0])
+                    metadata.swa_out_cache_loc[:n].copy_(swa_loc[:n])
+                    if n < metadata.swa_out_cache_loc.shape[0]:
+                        metadata.swa_out_cache_loc[n:].zero_()
+
         self.forward_metadata = metadata
 
     def init_forward_metadata_replay_cuda_graph_from_precomputed(
@@ -2814,7 +2899,7 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    self._write_loc_for_layer(forward_batch, layer, metadata),
                     k,
                     k_rope,
                 )
@@ -2927,6 +3012,9 @@ class DeepseekSparseAttnBackend(
                 page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
                     page_table_1
                 ).to(torch.int32)
+
+        if topk_transform_method != TopkTransformMethod.RAGGED:
+            page_table_1 = self._translate_page_table_for_layer(layer, page_table_1)
 
         if dsa_impl == "tilelang":
             if q_rope is not None:
@@ -3225,7 +3313,7 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    self._write_loc_for_layer(forward_batch, layer, metadata),
                     k,
                     k_rope,
                 )
@@ -3270,6 +3358,8 @@ class DeepseekSparseAttnBackend(
                 topk_indices=topk_indices,
                 page_size=1,
             )
+
+        page_table_1 = self._translate_page_table_for_layer(layer, page_table_1)
 
         if dsa_impl == "flashmla_sparse":
             if q_rope is not None:
@@ -4818,7 +4908,7 @@ class DeepseekSparseAttnBackend(
             assert k is not None and k_rope is not None, (
                 "For populating trtllm_mla kv cache, both k_nope and k_rope should be not None."
             )
-            write_loc = KVWriteLoc.for_layer(forward_batch, layer)
+            write_loc = self._write_loc_for_layer(forward_batch, layer, metadata)
             if cp_store_cache_loc is not None:
                 # cp_store_cache_loc is a prefix of out_cache_loc, so it keeps
                 # the batch's physical mark.
