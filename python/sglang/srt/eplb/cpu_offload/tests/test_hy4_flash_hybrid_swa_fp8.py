@@ -327,6 +327,49 @@ class TestHy4FlashHybridSWAFp8(unittest.TestCase):
                 f"FP8 scaled KV relative L2 too high for {(bs, heads, topk, kv_splits)}: {rel_l2:.4f}",
             )
 
+    def test_dsa_kv_cache_dtype_override_allows_triton_fp8_with_sinks(self):
+        from sglang.srt.arg_groups.overrides import _dsa_kv_cache_dtype_default
+
+        hf_cfg = HYV4FlashTextConfig(layer_types=_hy4_flash_hybrid_layer_types())
+        hf_cfg.architectures = ["HYV4FlashForConditionalGeneration"]
+        platform = types.SimpleNamespace(is_hip=False)
+
+        def make_view(kv_dtype, prefill_be, decode_be):
+            return types.SimpleNamespace(
+                attention_backend="dsa",
+                kv_cache_dtype=kv_dtype,
+                dsa_prefill_backend=prefill_be,
+                dsa_decode_backend=decode_be,
+                model_path="dummy",
+            )
+
+        with (
+            patch(
+                "sglang.srt.arg_groups.overrides.get_hf_config_cached",
+                return_value=hf_cfg,
+            ),
+            patch(
+                "sglang.srt.arg_groups.overrides.get_platform",
+                return_value=platform,
+            ),
+            patch("torch.cuda.get_device_capability", return_value=(12, 0)),
+        ):
+            # Triton prefill + decode allows explicit fp8_e4m3 with sinks.
+            self.assertEqual(
+                _dsa_kv_cache_dtype_default(make_view("fp8_e4m3", "triton", "triton")),
+                {},
+            )
+            # Default auto remains bfloat16 for sink models.
+            self.assertEqual(
+                _dsa_kv_cache_dtype_default(make_view("auto", "triton", "triton")),
+                {"kv_cache_dtype": "bfloat16"},
+            )
+            # Non-triton backends with sinks still reject fp8_e4m3.
+            with self.assertRaises(ValueError):
+                _dsa_kv_cache_dtype_default(
+                    make_view("fp8_e4m3", "flashmla_sparse", "triton")
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

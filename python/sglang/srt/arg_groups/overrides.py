@@ -547,9 +547,19 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
 
     kv_cache_dtype = view.kv_cache_dtype
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
-    if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+    triton_sink_fp8_allowed = (
+        kv_cache_dtype == "fp8_e4m3"
+        and view.dsa_prefill_backend == "triton"
+        and view.dsa_decode_backend == "triton"
+    )
+    if (
+        has_attention_sinks
+        and kv_cache_dtype not in ("auto", "bf16", "bfloat16")
+        and not triton_sink_fp8_allowed
+    ):
         raise ValueError(
-            "Learnable DSA attention sinks require a bfloat16 KV cache; "
+            "Learnable DSA attention sinks require a bfloat16 KV cache "
+            "(or fp8_e4m3 with --dsa-prefill-backend triton --dsa-decode-backend triton); "
             f"got kv_cache_dtype={kv_cache_dtype}."
         )
     if kv_cache_dtype == "auto":
