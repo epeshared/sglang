@@ -235,10 +235,20 @@ def _sparse_mla_block_k(kv: torch.Tensor) -> int:
 
 
 def _scaled_kv_block_k(kv: torch.Tensor, kv_scaled: bool) -> int:
-    # gfx950 with scaled-FP8 (fp8_ds_mla) KV: 64-key tiles spill scratch, 32-key tiles
-    # do not (1.4-2.1x faster at 8-384 rows, measured on MI350X, K3.1).
+    # Scaled-FP8 (fp8_ds_mla) stages both raw FP8 bytes and dequantized BF16
+    # tiles across pipeline stages (~110 KiB at BLOCK_K=64 with num_stages=2),
+    # which exceeds SM120/SM89's 99 KiB shared-memory limit and spills scratch
+    # on gfx950 (1.4-2.1x faster at 32-key tiles on MI350X).
     block_k = _sparse_mla_block_k(kv)
-    if kv_scaled and is_gfx95_supported():
+    if not kv_scaled:
+        return block_k
+    if is_gfx95_supported():
+        return min(block_k, 32)
+    device = kv.device.index
+    if device is None:
+        device = torch.cuda.current_device()
+    max_smem = _max_shared_memory(device)
+    if max_smem is None or max_smem < 128 * 1024:
         return min(block_k, 32)
     return block_k
 

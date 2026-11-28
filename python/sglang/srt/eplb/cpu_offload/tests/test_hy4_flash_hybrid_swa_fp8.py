@@ -274,44 +274,58 @@ class TestHy4FlashHybridSWAFp8(unittest.TestCase):
 
         torch.manual_seed(0)
         device = "cuda"
-        bs, heads, d_v, d_tail, num_kv, topk = 4, 8, 512, 64, 1024, 512
-        q_nope = torch.randn((bs, heads, d_v), dtype=torch.bfloat16, device=device) * 0.2
-        q_rope = torch.randn((bs, heads, d_tail), dtype=torch.bfloat16, device=device) * 0.2
+        d_v, d_tail, num_kv = 512, 64, 2560
         k_nope = torch.randn((num_kv, 1, d_v), dtype=torch.bfloat16, device=device) * 0.5
         k_rope = torch.randn((num_kv, 1, d_tail), dtype=torch.bfloat16, device=device) * 0.5
         kv_bf16 = torch.cat([k_nope, k_rope], dim=-1).contiguous()
         nope_fp8, rope_u8 = quantize_k_cache_separate(k_nope, k_rope)
         kv_fp8 = torch.cat([nope_fp8, rope_u8], dim=-1).contiguous().view(torch.float8_e4m3fn)
         self.assertEqual(kv_fp8.shape[-1], 656)
-
-        indices = torch.arange(topk, dtype=torch.int32, device=device).view(1, 1, topk).repeat(bs, 1, 1)
-        indices[1, 0, 200:] = -1
-        sinks = torch.randn((heads,), dtype=torch.float32, device=device)
         sm_scale = (d_v + d_tail) ** -0.5
 
-        out_bf16 = triton_sparse_mla_decode_splitk(
-            q_nope=q_nope,
-            q_rope=q_rope,
-            kv=kv_bf16,
-            indices=indices,
-            sm_scale=sm_scale,
-            d_v=d_v,
-            attn_sink=sinks,
-        )
-        out_fp8 = triton_sparse_mla_decode_splitk(
-            q_nope=q_nope,
-            q_rope=q_rope,
-            kv=kv_fp8,
-            indices=indices,
-            sm_scale=sm_scale,
-            d_v=d_v,
-            attn_sink=sinks,
-        )
-        self.assertFalse(torch.isnan(out_fp8).any())
-        rel_l2 = (
-            (out_fp8.float() - out_bf16.float()).norm() / out_bf16.float().norm()
-        ).item()
-        self.assertLess(rel_l2, 0.03, f"FP8 scaled KV relative L2 too high: {rel_l2:.4f}")
+        # Exercise both DSA (H=4, topk=2048) and SWA (H=8, topk=512) shapes, across
+        # both fused (kv_splits=1, prefill) and split-K (decode) kernels.
+        for bs, heads, topk, kv_splits in (
+            (4, 4, 2048, None),
+            (4, 8, 512, None),
+            (64, 8, 512, 1),
+            (64, 4, 2048, 1),
+        ):
+            q_nope = torch.randn((bs, heads, d_v), dtype=torch.bfloat16, device=device) * 0.2
+            q_rope = torch.randn((bs, heads, d_tail), dtype=torch.bfloat16, device=device) * 0.2
+            indices = torch.arange(topk, dtype=torch.int32, device=device).view(1, 1, topk).repeat(bs, 1, 1)
+            indices[1, 0, min(200, topk // 2) :] = -1
+            sinks = torch.randn((heads,), dtype=torch.float32, device=device)
+
+            out_bf16 = triton_sparse_mla_decode_splitk(
+                q_nope=q_nope,
+                q_rope=q_rope,
+                kv=kv_bf16,
+                indices=indices,
+                sm_scale=sm_scale,
+                d_v=d_v,
+                kv_splits=kv_splits,
+                attn_sink=sinks,
+            )
+            out_fp8 = triton_sparse_mla_decode_splitk(
+                q_nope=q_nope,
+                q_rope=q_rope,
+                kv=kv_fp8,
+                indices=indices,
+                sm_scale=sm_scale,
+                d_v=d_v,
+                kv_splits=kv_splits,
+                attn_sink=sinks,
+            )
+            self.assertFalse(torch.isnan(out_fp8).any())
+            rel_l2 = (
+                (out_fp8.float() - out_bf16.float()).norm() / out_bf16.float().norm()
+            ).item()
+            self.assertLess(
+                rel_l2,
+                0.03,
+                f"FP8 scaled KV relative L2 too high for {(bs, heads, topk, kv_splits)}: {rel_l2:.4f}",
+            )
 
 
 if __name__ == "__main__":
