@@ -17,11 +17,19 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
-    DSAMetadata,
 )
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
-from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, KVWriteLoc
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.pool_configurator import HybridSWAPoolConfigurator
+
+
+def _hy4_flash_hybrid_layer_types() -> list[str]:
+    # 12 DSA sparse layers + 30 sliding-window layers (42 total, matching Hy4-flash).
+    dsa_indices = {0, 3, 7, 10, 14, 17, 21, 24, 28, 31, 35, 39}
+    return [
+        "deepseek_sparse_attention" if i in dsa_indices else "sliding_attention"
+        for i in range(42)
+    ]
 
 
 class _DummySWAKVPool(BaseSWAKVPool):
@@ -37,6 +45,21 @@ class _DummySWAKVPool(BaseSWAKVPool):
     def translate_loc_from_full_to_swa(self, kv_indices: torch.Tensor) -> torch.Tensor:
         return self.full_to_swa_index_mapping[kv_indices]
 
+    def get_key_buffer(self, layer_id: int):
+        raise NotImplementedError
+
+    def get_value_buffer(self, layer_id: int):
+        raise NotImplementedError
+
+    def get_kv_buffer(self, layer_id: int):
+        raise NotImplementedError
+
+    def set_kv_buffer(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def get_state_buf_infos(self):
+        raise NotImplementedError
+
 
 class _DummyLayerRouter:
     def __init__(self, swa_layers: set[int]):
@@ -48,10 +71,13 @@ class _DummyLayerRouter:
 
 class TestHy4FlashHybridSWAFp8(unittest.TestCase):
     def test_hy4_flash_hybrid_swa_registration_and_layer_split(self):
-        cfg = HYV4FlashTextConfig()
+        layer_types = _hy4_flash_hybrid_layer_types()
+        cfg = HYV4FlashTextConfig(layer_types=layer_types)
         archs = ["HYV4FlashForConditionalGeneration"]
         self.assertTrue(is_hybrid_swa_model(archs, cfg))
         swa_ids, full_ids = get_hybrid_layer_ids(archs, cfg)
+        self.assertEqual(len(swa_ids), 30)
+        self.assertEqual(len(full_ids), 12)
         self.assertEqual(len(swa_ids) + len(full_ids), cfg.num_hidden_layers)
         self.assertEqual(
             swa_ids,
@@ -61,7 +87,6 @@ class TestHy4FlashHybridSWAFp8(unittest.TestCase):
             full_ids,
             [i for i, t in enumerate(cfg.layer_types) if t != "sliding_attention"],
         )
-        self.assertTrue(len(swa_ids) > 0 and len(full_ids) > 0)
 
         # Config with no sliding layers falls back to the ordinary KV pool.
         pure_dsa = HYV4FlashTextConfig(
@@ -150,7 +175,7 @@ class TestHy4FlashHybridSWAFp8(unittest.TestCase):
         )
 
     def test_hybrid_swa_pool_configurator_fp8_and_raw_key_budget(self):
-        hf_text = HYV4FlashTextConfig()
+        hf_text = HYV4FlashTextConfig(layer_types=_hy4_flash_hybrid_layer_types())
         hf_text.architectures = ["HYV4FlashForConditionalGeneration"]
         model_cfg = types.SimpleNamespace(
             hf_config=hf_text,
@@ -236,6 +261,57 @@ class TestHy4FlashHybridSWAFp8(unittest.TestCase):
         # FP8 (fp8_ds_mla): full = 656 (scaled FP8) + 132 + 256 = 1044 B; swa = 656 B.
         self.assertEqual(fp8_cfg._full_per_token, 656 + 132 + 256)
         self.assertEqual(fp8_cfg._swa_per_token, 656)
+
+    def test_triton_scaled_fp8_sparse_mla_with_sinks_matches_bf16_gpu(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU required for Triton sparse MLA kernel test")
+        from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
+            triton_sparse_mla_decode_splitk,
+        )
+        from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+            quantize_k_cache_separate,
+        )
+
+        torch.manual_seed(0)
+        device = "cuda"
+        bs, heads, d_v, d_tail, num_kv, topk = 4, 8, 512, 64, 1024, 512
+        q_nope = torch.randn((bs, heads, d_v), dtype=torch.bfloat16, device=device) * 0.2
+        q_rope = torch.randn((bs, heads, d_tail), dtype=torch.bfloat16, device=device) * 0.2
+        k_nope = torch.randn((num_kv, 1, d_v), dtype=torch.bfloat16, device=device) * 0.5
+        k_rope = torch.randn((num_kv, 1, d_tail), dtype=torch.bfloat16, device=device) * 0.5
+        kv_bf16 = torch.cat([k_nope, k_rope], dim=-1).contiguous()
+        nope_fp8, rope_u8 = quantize_k_cache_separate(k_nope, k_rope)
+        kv_fp8 = torch.cat([nope_fp8, rope_u8], dim=-1).contiguous().view(torch.float8_e4m3fn)
+        self.assertEqual(kv_fp8.shape[-1], 656)
+
+        indices = torch.arange(topk, dtype=torch.int32, device=device).view(1, 1, topk).repeat(bs, 1, 1)
+        indices[1, 0, 200:] = -1
+        sinks = torch.randn((heads,), dtype=torch.float32, device=device)
+        sm_scale = (d_v + d_tail) ** -0.5
+
+        out_bf16 = triton_sparse_mla_decode_splitk(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv=kv_bf16,
+            indices=indices,
+            sm_scale=sm_scale,
+            d_v=d_v,
+            attn_sink=sinks,
+        )
+        out_fp8 = triton_sparse_mla_decode_splitk(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv=kv_fp8,
+            indices=indices,
+            sm_scale=sm_scale,
+            d_v=d_v,
+            attn_sink=sinks,
+        )
+        self.assertFalse(torch.isnan(out_fp8).any())
+        rel_l2 = (
+            (out_fp8.float() - out_bf16.float()).norm() / out_bf16.float().norm()
+        ).item()
+        self.assertLess(rel_l2, 0.03, f"FP8 scaled KV relative L2 too high: {rel_l2:.4f}")
 
 
 if __name__ == "__main__":
