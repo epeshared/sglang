@@ -854,15 +854,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 self._full_per_token += index_elements * torch._utils._element_size(
                     DSATokenToKVPool.index_k_with_scale_buffer_dtype
                 )
-                # Hy4-Flash compressed IndexPool lazily allocates a BF16 raw-key
-                # buffer sized to the full pool per DSA layer; budget it here so
-                # high-capacity hybrid SWA + FP8 pools do not OOM on first forward.
-                if getattr(
-                    model_config.hf_text_config, "use_compressed_indexer", False
-                ):
-                    self._full_per_token += (
-                        index_head_dim * torch._utils._element_size(torch.bfloat16)
-                    )
+                # Hy4-Flash FlashIndexPool keeps only an O(max_running_requests)
+                # per-request 4-token tail buffer (<1 MiB), so no per-full-token
+                # raw-key charge is needed here.
             if (
                 is_dsa
                 and kv_cache_dtype == torch.float8_e4m3fn

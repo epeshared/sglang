@@ -264,13 +264,15 @@ def _decode_update_kernel(
     key_stride,
     key_norm_ptr,  # [128] bf16 RMSNorm weight of the raw key
     key_eps,
-    out_loc_ptr,  # [R] this step's KV slot of each row
+    out_loc_ptr,  # [R] this step's KV slot of each row (<= 0 marks padded rows)
+    req_idx_ptr,  # [R] request pool index of each row
     seqlen_ptr,  # [R] int32 sequence length including this token
     pages_ptr,  # [R, NP] int32 64-token page table (row r is request r)
     pages_stride,
     num_pages,
-    raw_ptr,  # [slots, 128] bf16 raw keys
-    raw_slots,
+    tail_ptr,  # [req_slots, RATIO, 128] bf16 per-request tail raw keys
+    pad_row,  # sentinel row index (req_slots - 1)
+    index_slots,  # total token slots addressable in buf_ptr
     wv_ptr,
     wg_ptr,
     ape_ptr,
@@ -279,6 +281,7 @@ def _decode_update_kernel(
     buf_ptr,
     buf_page_stride,
     xyz_ptr,  # [slots, 3] int32 MRoPE positions per KV slot (MROPE only)
+    xyz_slots,  # rows in xyz_ptr (for bounds clamping)
     eps,
     RATIO: tl.constexpr,
     PAGE: tl.constexpr,
@@ -286,44 +289,50 @@ def _decode_update_kernel(
     S1: tl.constexpr,
     S2: tl.constexpr,
 ):
-    """Decode: normalize and store each row's raw key, then pool the row's group
-    if this token completes it."""
+    """Decode: normalize and store each row's raw key into its per-request
+    tail buffer, then pool the row's group if this token completes it.
+
+    Padded CUDA graph rows (``out_loc <= 0`` or ``pos < 0``) skip both
+    updating live request slots and pooling so they never corrupt request 0.
+    """
     r = tl.program_id(0)
+    slot = tl.load(out_loc_ptr + r).to(tl.int64)
+    pos = tl.load(seqlen_ptr + r).to(tl.int64) - 1
+    raw_req = tl.load(req_idx_ptr + r).to(tl.int64)
+    valid = (slot > 0) & (pos >= 0) & (raw_req >= 0) & (raw_req < pad_row)
+    req = tl.where(valid, raw_req, pad_row)
+    tail_col = tl.where(valid, pos % RATIO, 0)
     d = tl.arange(0, 128)
     x = tl.load(key_ptr + r * key_stride + d).to(tl.float32)
     w = tl.load(key_norm_ptr + d).to(tl.float32)
     key = x * tl.rsqrt(tl.sum(x * x, axis=0) / 128 + key_eps) * w
-    slot = tl.load(out_loc_ptr + r).to(tl.int64)
-    slot = tl.minimum(tl.maximum(slot, 0), raw_slots - 1)
-    tl.store(raw_ptr + slot * 128 + d, key.to(tl.bfloat16))
-    pos = tl.load(seqlen_ptr + r).to(tl.int64) - 1
-    if (pos >= 0) & (pos % RATIO == RATIO - 1):
+    # Padded rows write only to the write-only sentinel pad_row and never pool.
+    tl.store(tail_ptr + (req * RATIO + tail_col) * 128 + d, key.to(tl.bfloat16))
+    if valid & (pos % RATIO == RATIO - 1):
         # The other threads re-read this row's key from global memory.
         tl.debug_barrier()
         rows = tl.arange(0, 16)
         live = rows < RATIO
+        tail_slots = req * RATIO + tl.where(live, rows, 0)
         first = pos - (RATIO - 1)
-        tok = first + tl.where(live, rows, 0)
-        page = tl.load(
-            pages_ptr + r * pages_stride + tl.minimum(tok // 64, num_pages - 1),
-            mask=live,
-            other=0,
+        first_page = tl.load(
+            pages_ptr + r * pages_stride + tl.minimum(first // 64, num_pages - 1)
         ).to(tl.int64)
-        slots = tl.minimum(tl.maximum(page * 64 + tok % 64, 0), raw_slots - 1)
-        dst = tl.sum(tl.where(rows == 0, slots, 0), axis=0)
+        dst = tl.minimum(tl.maximum(first_page * 64 + first % 64, 0), index_slots - 1)
         if MROPE:
+            xyz_dst = tl.minimum(dst, xyz_slots - 1)
             rope_pos = _mrope_positions(
-                tl.load(xyz_ptr + dst * 3),
-                tl.load(xyz_ptr + dst * 3 + 1),
-                tl.load(xyz_ptr + dst * 3 + 2),
+                tl.load(xyz_ptr + xyz_dst * 3),
+                tl.load(xyz_ptr + xyz_dst * 3 + 1),
+                tl.load(xyz_ptr + xyz_dst * 3 + 2),
                 S1,
                 S2,
             )
         else:
             rope_pos = first
         _pool_group(
-            raw_ptr,
-            slots,
+            tail_ptr,
+            tail_slots,
             live,
             rope_pos,
             dst,
@@ -344,9 +353,10 @@ def indexpool_decode_update(
     key_norm_weight,
     key_eps,
     out_loc,
+    req_pool_indices,
     seq_lens,
     pages,
-    raw_keys,
+    tail_keys,
     wv_t,
     wg_t,
     ape,
@@ -358,29 +368,43 @@ def indexpool_decode_update(
     rope_xyz=None,
     mrope_section=None,
 ):
-    """Decode step of the IndexPool cache: RMSNorm + store of each row's raw key,
-    and the pooled FP8 key of every group this step completes.
+    """Decode step of the IndexPool cache: RMSNorm + store of each row's raw key
+    into its per-request 4-token tail buffer, and pool every group this step
+    completes.
 
-    raw_key_proj: [R, 128] bf16 (row stride free); seq_lens: [R] int32 including
-    this token; pages: [R, NP] int32 64-token page table. With MRoPE, rope_xyz
-    [slots, 3] int32 holds each KV slot's (t, h, w) position."""
+    raw_key_proj: [R, 128] bf16 (row stride free); req_pool_indices: [R] int;
+    seq_lens: [R] int32 including this token; pages: [R, NP] int32 64-token
+    page table; tail_keys: [req_slots, 4, 128] bf16 contiguous (last row is
+    the sentinel pad_row). With MRoPE, rope_xyz [slots, 3] int32 holds each
+    KV slot's (t, h, w) position."""
     rows = raw_key_proj.shape[0]
     if rows == 0:
         return
     assert raw_key_proj.stride(1) == 1
+    assert (
+        tail_keys.is_contiguous()
+        and tail_keys.ndim == 3
+        and tail_keys.shape[1] == 4
+        and tail_keys.shape[2] == INDEX_DIM
+    )
     mrope = mrope_section is not None
+    pad_row = tail_keys.shape[0] - 1
+    index_slots = index_buf.shape[0] * page_size
+    xyz_slots = rope_xyz.shape[0] if mrope else 1
     _decode_update_kernel[(rows,)](
         raw_key_proj,
         raw_key_proj.stride(0),
         key_norm_weight,
         key_eps,
         out_loc,
+        req_pool_indices,
         seq_lens,
         pages,
         pages.stride(0),
         pages.shape[1],
-        raw_keys,
-        raw_keys.shape[0],
+        tail_keys,
+        pad_row,
+        index_slots,
         wv_t,
         wg_t,
         ape,
@@ -388,7 +412,8 @@ def indexpool_decode_update(
         inv_freq,
         index_buf,
         index_buf.stride(0),
-        rope_xyz if mrope else raw_keys,
+        rope_xyz if mrope else tail_keys,
+        xyz_slots,
         eps,
         RATIO=4,
         PAGE=page_size,

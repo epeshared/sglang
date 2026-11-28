@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import os
 import random
 import time
 from collections import deque
@@ -4456,6 +4457,8 @@ class SchedulerDisaggregationDecodeMixin:
 
         # construct fake completed prefill
         new_batch.prepare_for_prebuilt()
+        _reset_prebuilt_indexpool_tail_keys(self, new_batch)
+        _maybe_seed_fake_pd_prebuilt_batch(self, new_batch)
         self.sampler_params_pool.write(new_batch.reqs)
         # Replays the prefill node's output token into the penalty history.
         self.penalty_status_pool.alloc(new_batch.reqs)
@@ -4595,3 +4598,237 @@ class SchedulerDisaggregationDecodeMixin:
                 # Give completed host transfers device space before new arrivals.
                 self._preallocate_new_requests()
         return prealloc_deferred
+
+
+_REAL_KV_SEED_CACHE: dict[str, dict] = {}
+
+
+def _get_scheduler_model(scheduler):
+    tp_worker = getattr(scheduler, "tp_worker", None)
+    runner = getattr(tp_worker, "model_runner", None) if tp_worker is not None else None
+    return getattr(runner, "model", None) if runner is not None else None
+
+
+def _reset_prebuilt_indexpool_tail_keys(scheduler, new_batch: ScheduleBatch) -> None:
+    """Zero per-request FlashIndexPool tail buffers on prebuilt admission."""
+    model = _get_scheduler_model(scheduler)
+    if model is None:
+        return
+    req_indices = getattr(new_batch, "req_pool_indices", None)
+    if req_indices is None:
+        return
+    reset_fn = getattr(model, "reset_indexpool_tail_keys", None)
+    if callable(reset_fn):
+        reset_fn(req_indices)
+        return
+    inner = getattr(model, "model", None)
+    reset_fn = getattr(inner, "reset_indexpool_tail_keys", None) if inner is not None else None
+    if callable(reset_fn):
+        reset_fn(req_indices)
+
+
+def _load_real_kv_seed(path: str) -> dict:
+    cached = _REAL_KV_SEED_CACHE.get(path)
+    if cached is not None:
+        return cached
+    data = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise ValueError(f"Unsupported real KV seed schema in {path!r}")
+    required = (
+        "page_size",
+        "kv_bytes_per_tok",
+        "index_page_bytes",
+        "swa_window",
+        "num_full_layers",
+        "num_swa_layers",
+        "full_kv",
+        "full_index_k",
+        "swa_kv",
+        "doc_tail_token_ids",
+    )
+    missing = [k for k in required if k not in data]
+    if missing:
+        raise ValueError(f"Real KV seed {path!r} missing keys: {missing}")
+    _REAL_KV_SEED_CACHE[path] = data
+    logger.info(
+        "[real_kv_seed] loaded %s (pages=%d, docs=%d, full_layers=%d, swa_layers=%d, dtype=%s)",
+        path,
+        int(data["full_kv"].shape[1]),
+        int(data["swa_kv"].shape[1]),
+        int(data["num_full_layers"]),
+        int(data["num_swa_layers"]),
+        data.get("kv_dtype", ""),
+    )
+    return data
+
+
+def _is_fake_pd_request(scheduler, req: Req) -> bool:
+    if _is_fake_transfer(req):
+        return True
+    if getattr(scheduler, "transfer_backend", None) == TransferBackend.FAKE:
+        return True
+    server_args = getattr(scheduler, "server_args", None)
+    return getattr(server_args, "disaggregation_transfer_backend", None) == "fake"
+
+
+def _maybe_seed_fake_pd_prebuilt_batch(scheduler, new_batch: ScheduleBatch) -> None:
+    """Populate newly admitted Fake-PD requests with real SWA+FP8 KV pages.
+
+    Opt-in via ``SGLANG_FAKE_PD_SEED_KV_PATH`` (zero overhead when unset).
+    Uses deterministic cyclic page rotation per request across all TP ranks so
+    requests share zero physical prefix slots while reproducing realistic
+    non-zero KV attention and natural MoE routing distributions.
+    """
+    seed_path = os.environ.get("SGLANG_FAKE_PD_SEED_KV_PATH", "").strip()
+    if not seed_path or not new_batch.reqs:
+        return
+
+    seed = _load_real_kv_seed(seed_path)
+    kv_pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
+    if not hasattr(kv_pool, "full_kv_pool") or not hasattr(kv_pool, "swa_kv_pool"):
+        raise RuntimeError(
+            "SGLANG_FAKE_PD_SEED_KV_PATH requires a hybrid SWAKVPool"
+        )
+
+    full_kv_pool = kv_pool.full_kv_pool
+    swa_kv_pool = kv_pool.swa_kv_pool
+    full_to_swa = kv_pool.full_to_swa_index_mapping
+    page_size = int(seed["page_size"])
+    if int(kv_pool.page_size) != page_size:
+        raise ValueError(
+            f"Real KV seed page_size={page_size} != pool page_size={kv_pool.page_size}"
+        )
+
+    num_full_layers = int(seed["num_full_layers"])
+    num_swa_layers = int(seed["num_swa_layers"])
+    if len(full_kv_pool.kv_buffer) != num_full_layers or len(swa_kv_pool.kv_buffer) != num_swa_layers:
+        raise ValueError(
+            f"Real KV seed layers=({num_full_layers}, {num_swa_layers}) != "
+            f"pool layers=({len(full_kv_pool.kv_buffer)}, {len(swa_kv_pool.kv_buffer)})"
+        )
+    kv_bytes = int(seed["kv_bytes_per_tok"])
+    index_page_bytes = int(seed["index_page_bytes"])
+    pool_kv_bytes = int(full_kv_pool.kv_buffer[0].view(torch.uint8).shape[-1])
+    pool_idx_bytes = int(full_kv_pool.index_key_cache.buffer[0].view(torch.uint8).shape[-1])
+    if pool_kv_bytes != kv_bytes or pool_idx_bytes != index_page_bytes:
+        raise ValueError(
+            f"Real KV seed bytes=({kv_bytes}, {index_page_bytes}) != "
+            f"pool bytes=({pool_kv_bytes}, {pool_idx_bytes})"
+        )
+
+    full_kv_seed = seed["full_kv"]
+    full_idx_seed = seed["full_index_k"]
+    swa_kv_seed = seed["swa_kv"]
+    doc_tail_ids = seed["doc_tail_token_ids"]
+    total_seed_pages = int(full_kv_seed.shape[1])
+    num_docs = int(swa_kv_seed.shape[1])
+    seed_swa_window = int(swa_kv_seed.shape[2])
+
+    req_to_token = scheduler.req_to_token_pool.req_to_token
+    model = _get_scheduler_model(scheduler)
+    inner_model = getattr(model, "model", model) if model is not None else None
+    engram_hasher = getattr(inner_model, "engram_hasher", None) if inner_model is not None else None
+    rope_store = getattr(inner_model, "rope_store", None) if inner_model is not None else None
+
+    counter = int(getattr(scheduler, "_fake_pd_seed_counter", 0))
+    for req in new_batch.reqs:
+        if not _is_fake_pd_request(scheduler, req):
+            continue
+        seed_idx = counter
+        counter += 1
+
+        ridx = int(req.kv.req_pool_idx)
+        seq_len = int(pre_alloc_fill_len(req))
+        if seq_len <= 0:
+            continue
+        full_slots = req_to_token[ridx, :seq_len].to(torch.int64)
+        n_full_pages = seq_len // page_size
+        rem = seq_len % page_size
+        doc_id = seed_idx % num_docs
+        # Prime stride (97) rotates page order per request without aliasing docs.
+        shift = (seed_idx * 97) % total_seed_pages
+
+        if n_full_pages > 0:
+            tgt_pages = (full_slots[: n_full_pages * page_size : page_size] // page_size).to(
+                torch.int64
+            )
+            src_pages = (torch.arange(n_full_pages, dtype=torch.int64) + shift) % total_seed_pages
+            for layer_i in range(num_full_layers):
+                dst_kv = full_kv_pool.kv_buffer[layer_i].view(torch.uint8)
+                num_buf_pages = int(dst_kv.shape[0]) // page_size
+                dst_pages = dst_kv[: num_buf_pages * page_size].reshape(
+                    num_buf_pages, page_size, kv_bytes
+                )
+                dst_pages[tgt_pages] = full_kv_seed[layer_i].index_select(0, src_pages).to(
+                    device=dst_kv.device, non_blocking=True
+                )
+                dst_idx = full_kv_pool.index_key_cache.buffer[layer_i].view(torch.uint8)
+                dst_idx[tgt_pages] = full_idx_seed[layer_i].index_select(0, src_pages).to(
+                    device=dst_idx.device, non_blocking=True
+                )
+
+        if rem > 0:
+            rem_slots = full_slots[n_full_pages * page_size : seq_len]
+            tail_src_page = (shift + n_full_pages) % total_seed_pages
+            tgt_tail_page = (rem_slots[0] // page_size).to(torch.int64)
+            for layer_i in range(num_full_layers):
+                dst_kv_flat = full_kv_pool.kv_buffer[layer_i].view(torch.uint8).reshape(
+                    int(full_kv_pool.kv_buffer[layer_i].shape[0]), -1
+                )
+                dst_kv_flat[rem_slots] = full_kv_seed[layer_i, tail_src_page, :rem].to(
+                    device=dst_kv_flat.device, non_blocking=True
+                )
+                dst_idx = full_kv_pool.index_key_cache.buffer[layer_i].view(torch.uint8)
+                dst_idx[tgt_tail_page] = full_idx_seed[layer_i, tail_src_page].to(
+                    device=dst_idx.device, non_blocking=True
+                )
+
+        if full_to_swa is not None:
+            swa_win = min(seq_len, seed_swa_window)
+            tail_full_slots = full_slots[seq_len - swa_win : seq_len]
+            swa_slots = full_to_swa[tail_full_slots].to(torch.int64)
+            valid_mask = swa_slots > 0
+            valid_swa = swa_slots[valid_mask]
+            if valid_swa.numel() > 0:
+                src_pos = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1).cpu()
+                src_slice_start = seed_swa_window - swa_win
+                src_indices = src_pos + src_slice_start
+                for layer_i in range(num_swa_layers):
+                    s_dst = swa_kv_pool.kv_buffer[layer_i].view(torch.uint8).reshape(
+                        int(swa_kv_pool.kv_buffer[layer_i].shape[0]), -1
+                    )
+                    s_dst[valid_swa] = swa_kv_seed[layer_i, doc_id].index_select(
+                        0, src_indices
+                    ).to(device=s_dst.device, non_blocking=True)
+
+        tail_ids = doc_tail_ids[doc_id]
+        n_tail = int(tail_ids.numel())
+        if n_tail > 0:
+            max_wave = min(16, max(1, n_tail - 8))
+            pick = n_tail - 1 - ((seed_idx // num_docs) % max_wave)
+            if len(req.output_ids) > 0:
+                req.output_ids[-1] = int(tail_ids[pick].item())
+            if engram_hasher is not None:
+                n_hist = int(getattr(engram_hasher, "max_ngram_size", 1)) - 1
+                if n_hist > 0 and pick >= n_hist:
+                    ensure_fn = getattr(engram_hasher, "_ensure_history", None)
+                    history = (
+                        ensure_fn(full_slots.device)
+                        if callable(ensure_fn)
+                        else getattr(engram_hasher, "history", None)
+                    )
+                    if history is not None and ridx < int(history.shape[0]):
+                        # Oldest-first history matching FlashEngramHasher.forward.
+                        hist_vals = tail_ids[pick - n_hist : pick].to(
+                            dtype=history.dtype, device=history.device
+                        )
+                        history[ridx] = hist_vals
+
+        if rope_store is not None and getattr(rope_store, "buffer", None) is not None:
+            pos = torch.arange(seq_len, dtype=torch.int32, device=rope_store.buffer.device)
+            slots_clamped = full_slots.to(rope_store.buffer.device).clamp(
+                0, int(rope_store.buffer.shape[0]) - 1
+            )
+            rope_store.buffer[slots_clamped] = pos[:, None].expand(-1, 3)
+
+    scheduler._fake_pd_seed_counter = counter

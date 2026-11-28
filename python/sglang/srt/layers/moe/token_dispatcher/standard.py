@@ -184,7 +184,10 @@ class StandardDispatcher(BaseDispatcher):
         return mapping
 
     def dispatch(
-        self, hidden_states: torch.Tensor, topk_output: TopKOutput
+        self,
+        hidden_states: torch.Tensor,
+        topk_output: TopKOutput,
+        local_mapped: bool = False,
     ) -> StandardDispatchOutput:
 
         needs_dp_allgather = should_use_flashinfer_cutlass_moe_fp4_allgather()
@@ -272,9 +275,12 @@ class StandardDispatcher(BaseDispatcher):
                 )
             elif not self.use_aiter_moe_runner:
                 if TopKOutputChecker.format_is_standard(topk_output):
-                    topk_ids_local = _map_topk_ids_to_local_experts(
-                        topk_output.topk_ids, self.local_expert_mapping
-                    )
+                    if local_mapped and not needs_dp_allgather:
+                        topk_ids_local = topk_output.topk_ids
+                    else:
+                        topk_ids_local = _map_topk_ids_to_local_experts(
+                            topk_output.topk_ids, self.local_expert_mapping
+                        )
                     # Drop dp-attention MAX_LEN pad rows from the dispatch:
                     # pad rows carry stale hidden through the router and
                     # their expert outputs are discarded downstream — pure

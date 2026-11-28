@@ -126,12 +126,17 @@ class RunnerView:
         hidden_size = _model_moe_hidden_size(self.model)
         topk = getattr(hf_cfg, "num_experts_per_tok", 8)
         _raw_max_hits = getattr(self.server_args, "cpu_offload_max_hits", 0)
+        max_hits = (
+            _raw_max_hits
+            if _raw_max_hits > 0
+            else (max_tokens if static else None)
+        )
         gctx = init_cuda_graph_offload(
             hidden_size=hidden_size,
             topk=topk,
             max_tokens=max_tokens,
             max_spins=getattr(self.server_args, "cpu_offload_max_spin", 50_000_000),
-            max_hits=_raw_max_hits if _raw_max_hits > 0 else None,
+            max_hits=max_hits,
         )
         if gctx is None:
             raise RuntimeError("CPU 图 offload 上下文初始化失败")
@@ -427,7 +432,7 @@ def register_runner_model(runner):
             registered = register_model_moe_layers(runner.model, runtime)
         if runtime.is_active_locally() and not registered:
             raise RuntimeError("已启用 CPU 专家，但模型中没有成功登记的专家层")
-    if step_trace.ENABLED:
+    if step_trace.ENABLED and not _dump_real_kv_seed_path():
         step_trace.init_step_trace(runner._cpu_offload_view)
 
 
@@ -444,10 +449,229 @@ def finish_initialization(runner):
         record_rank_startup(runner._cpu_offload_view.tp_rank)
 
 
+_TAIL_TOKENS_LEN = 64
+
+
+def _dump_real_kv_seed_path() -> str:
+    return os.environ.get("SGLANG_DUMP_REAL_KV_SEED_PATH", "").strip()
+
+
+class _RealKvSeedDumper:
+    """Opt-in rank-0 dumper capturing real SWA+FP8 KV snapshots for Tier 1B Fake-PD."""
+
+    def __init__(self):
+        self.pending_tail_tokens: dict[int, list[int]] = {}
+        self.docs: list[dict] = []
+        self.saved_path: str | None = None
+        self._last_batch = None
+
+    def reset(self):
+        self.pending_tail_tokens.clear()
+        self.docs.clear()
+        self.saved_path = None
+        self._last_batch = None
+
+    def on_forward_begin(self, forward_batch):
+        self._last_batch = forward_batch
+        mode = getattr(forward_batch, "forward_mode", None)
+        if mode is None or not mode.is_extend():
+            return
+        input_ids = getattr(forward_batch, "input_ids", None)
+        req_indices = getattr(forward_batch, "req_pool_indices", None)
+        ext_lens = getattr(forward_batch, "extend_seq_lens", None)
+        if input_ids is None or req_indices is None or ext_lens is None:
+            return
+        prefix_lens = getattr(forward_batch, "extend_prefix_lens", None)
+        ridxs = req_indices.tolist()
+        elens = ext_lens.tolist()
+        plens = prefix_lens.tolist() if prefix_lens is not None else [0] * len(ridxs)
+        offset = 0
+        for ridx, elen, plen in zip(ridxs, elens, plens):
+            ridx = int(ridx)
+            elen = int(elen)
+            if int(plen) == 0:
+                self.pending_tail_tokens[ridx] = []
+            buf = self.pending_tail_tokens.setdefault(ridx, [])
+            if elen > 0:
+                take = min(_TAIL_TOKENS_LEN, elen)
+                chunk = input_ids[offset + elen - take : offset + elen].tolist()
+                buf.extend(int(t) for t in chunk)
+                if len(buf) > _TAIL_TOKENS_LEN:
+                    del buf[:-_TAIL_TOKENS_LEN]
+            offset += elen
+
+    def on_forward_end(self, runner, dump_path: str):
+        fb = self._last_batch
+        self._last_batch = None
+        if self.saved_path == dump_path or fb is None:
+            return
+        view = getattr(runner, "_cpu_offload_view", None)
+        tp_rank = int(view.tp_rank) if view is not None else int(getattr(runner, "tp_rank", 0))
+        if tp_rank != 0:
+            return
+        mode = getattr(fb, "forward_mode", None)
+        if mode is None or not mode.is_decode():
+            return
+        req_indices = getattr(fb, "req_pool_indices", None)
+        seq_lens = getattr(fb, "seq_lens", None)
+        if req_indices is None or seq_lens is None:
+            return
+
+        target_docs = max(1, int(os.environ.get("SGLANG_DUMP_REAL_KV_SEED_DOCS", "4")))
+        min_len = max(64, int(os.environ.get("SGLANG_DUMP_REAL_KV_SEED_MIN_LEN", "16384")))
+        swa_window_cfg = max(1, int(os.environ.get("SGLANG_DUMP_REAL_KV_SEED_SWA_WINDOW", "512")))
+        kv_pool = getattr(runner, "token_to_kv_pool", None)
+        req_pool = getattr(runner, "req_to_token_pool", None)
+        if (
+            kv_pool is None
+            or req_pool is None
+            or not hasattr(kv_pool, "full_kv_pool")
+            or not hasattr(kv_pool, "swa_kv_pool")
+        ):
+            return
+
+        import torch
+
+        ridxs = req_indices.tolist()
+        slens = seq_lens.tolist()
+        input_ids = getattr(fb, "input_ids", None)
+        page_size = int(kv_pool.page_size)
+        full_kv_pool = kv_pool.full_kv_pool
+        swa_kv_pool = kv_pool.swa_kv_pool
+        full_to_swa = kv_pool.full_to_swa_index_mapping
+        req_to_token = req_pool.req_to_token
+
+        synced = False
+        for i, (ridx, slen) in enumerate(zip(ridxs, slens)):
+            ridx = int(ridx)
+            slen = int(slen)
+            if ridx not in self.pending_tail_tokens or slen < min_len:
+                continue
+            tail = self.pending_tail_tokens.pop(ridx)
+            if input_ids is not None and i < int(input_ids.shape[0]):
+                tail.append(int(input_ids[i].item()))
+            if not tail:
+                tail = [1] * _TAIL_TOKENS_LEN
+            elif len(tail) < _TAIL_TOKENS_LEN:
+                tail = [tail[0]] * (_TAIL_TOKENS_LEN - len(tail)) + tail
+            else:
+                tail = tail[-_TAIL_TOKENS_LEN:]
+
+            n_pages = (slen - 1) // page_size
+            if n_pages <= 0:
+                continue
+            if not synced and req_to_token.is_cuda:
+                torch.cuda.synchronize()
+                synced = True
+
+            total_tok = n_pages * page_size
+            live_full_slots = req_to_token[ridx, :slen].to(torch.int64)
+            full_slots = live_full_slots[:total_tok]
+            full_pages = (full_slots[::page_size] // page_size).to(torch.int64)
+
+            full_kv_layers = []
+            kv_bytes = 0
+            for buf in full_kv_pool.kv_buffer:
+                raw = buf.view(torch.uint8)
+                kv_bytes = int(raw.shape[-1])
+                num_buf_pages = int(raw.shape[0]) // page_size
+                raw_pages = raw[: num_buf_pages * page_size].reshape(
+                    num_buf_pages, page_size, kv_bytes
+                )
+                full_kv_layers.append(raw_pages[full_pages].cpu())
+            full_kv = torch.stack(full_kv_layers, dim=0)
+
+            idx_layers = []
+            index_page_bytes = 0
+            for ibuf in full_kv_pool.index_key_cache.buffer:
+                iraw = ibuf.view(torch.uint8)
+                index_page_bytes = int(iraw.shape[-1])
+                idx_layers.append(iraw[full_pages].cpu())
+            full_index_k = torch.stack(idx_layers, dim=0)
+
+            swa_window = min(swa_window_cfg, slen)
+            tail_full_slots = live_full_slots[slen - swa_window : slen]
+            swa_slots = full_to_swa[tail_full_slots].to(torch.int64).clamp(min=0)
+            swa_layers = []
+            for sbuf in swa_kv_pool.kv_buffer:
+                sraw = sbuf.view(torch.uint8).reshape(int(sbuf.shape[0]), -1)
+                swa_layers.append(sraw[swa_slots].cpu())
+            swa_kv = torch.stack(swa_layers, dim=0)
+
+            self.docs.append(
+                {
+                    "n_pages": n_pages,
+                    "full_kv": full_kv,
+                    "full_index_k": full_index_k,
+                    "swa_kv": swa_kv,
+                    "tail_token_ids": torch.tensor(tail, dtype=torch.int64),
+                    "kv_bytes": kv_bytes,
+                    "index_page_bytes": index_page_bytes,
+                    "swa_window": swa_window,
+                }
+            )
+            logger.info(
+                "[real_kv_seed] captured doc %d/%d (req_pool_idx=%d, seq_len=%d, n_pages=%d)",
+                len(self.docs),
+                target_docs,
+                ridx,
+                slen,
+                n_pages,
+            )
+            if len(self.docs) >= target_docs:
+                self._flush_to_disk(dump_path, page_size, kv_pool)
+                break
+
+    def _flush_to_disk(self, dump_path: str, page_size: int, kv_pool):
+        import torch
+
+        d0 = self.docs[0]
+        payload = {
+            "schema_version": 1,
+            "page_size": int(page_size),
+            "kv_bytes_per_tok": int(d0["kv_bytes"]),
+            "index_page_bytes": int(d0["index_page_bytes"]),
+            "swa_window": int(d0["swa_window"]),
+            "num_full_layers": int(d0["full_kv"].shape[0]),
+            "num_swa_layers": int(d0["swa_kv"].shape[0]),
+            "kv_dtype": str(getattr(kv_pool, "dtype", "")),
+            "doc_pages": [int(d["n_pages"]) for d in self.docs],
+            "full_kv": torch.cat([d["full_kv"] for d in self.docs], dim=1).contiguous(),
+            "full_index_k": torch.cat(
+                [d["full_index_k"] for d in self.docs], dim=1
+            ).contiguous(),
+            "swa_kv": torch.stack([d["swa_kv"] for d in self.docs], dim=1).contiguous(),
+            "doc_tail_token_ids": torch.stack(
+                [d["tail_token_ids"] for d in self.docs], dim=0
+            ).contiguous(),
+        }
+        parent = os.path.dirname(os.path.abspath(dump_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{dump_path}.tmp.{os.getpid()}"
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, dump_path)
+        self.saved_path = dump_path
+        self.docs.clear()
+        logger.info(
+            "[real_kv_seed] saved %s (docs=%d, total_pages=%d, kv_dtype=%s)",
+            dump_path,
+            len(payload["doc_pages"]),
+            sum(payload["doc_pages"]),
+            payload["kv_dtype"],
+        )
+
+
+_REAL_KV_SEED_DUMPER = _RealKvSeedDumper()
+
+
 @contextmanager
 def forward_scope(forward_batch):
+    dump_path = _dump_real_kv_seed_path()
+    if dump_path:
+        _REAL_KV_SEED_DUMPER.on_forward_begin(forward_batch)
     step = None
-    if step_trace.ENABLED and forward_batch.forward_mode.is_decode():
+    if step_trace.ENABLED and not dump_path and forward_batch.forward_mode.is_decode():
         step = step_trace.begin_step(forward_batch)
     try:
         yield
@@ -461,7 +685,12 @@ def forward_scope(forward_batch):
 
 
 def finish_forward(runner):
-    if runner.is_draft_worker or runner.eplb_manager is not None:
+    if runner.is_draft_worker:
+        return
+    dump_path = _dump_real_kv_seed_path()
+    if dump_path:
+        _REAL_KV_SEED_DUMPER.on_forward_end(runner, dump_path)
+    if runner.eplb_manager is not None:
         return
     from sglang.srt.eplb.cpu_offload import get_cpu_offload_runtime
 

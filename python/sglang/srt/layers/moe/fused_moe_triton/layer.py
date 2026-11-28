@@ -6,7 +6,7 @@ import logging
 import os
 from enum import Enum
 from functools import cached_property
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 from torch.nn.parameter import UninitializedParameter
@@ -1734,11 +1734,15 @@ class FusedMoE(torch.nn.Module):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
         pre_quant_input: Optional[Tuple] = None,
+        overlap_fn: Optional[Callable[[], None]] = None,
     ):
         if self._use_ascend_fuseep:
             from sglang.srt.hardware_backend.npu.moe.fuseep import forward_fuseep
 
-            return forward_fuseep(self, hidden_states, topk_output)
+            out = forward_fuseep(self, hidden_states, topk_output)
+            if overlap_fn is not None:
+                overlap_fn()
+            return out
         if is_in_tc_piecewise_cuda_graph():
             if TopKOutputChecker.format_is_bypassed(topk_output) and (
                 topk_output.expert_location_dispatch_info is not None
@@ -1746,18 +1750,24 @@ class FusedMoE(torch.nn.Module):
             ):
                 # The opaque logits-only op cannot carry padding or placement metadata.
                 return self.forward_impl(
-                    hidden_states, topk_output, pre_quant_input=pre_quant_input
+                    hidden_states,
+                    topk_output,
+                    pre_quant_input=pre_quant_input,
+                    overlap_fn=overlap_fn,
                 )
             if TopKOutputChecker.format_is_standard(topk_output):
-                return moe_forward_piecewise_cuda_graph_impl(
+                out = moe_forward_piecewise_cuda_graph_impl(
                     hidden_states,
                     topk_output.topk_weights,
                     topk_output.topk_ids,
                     topk_output.router_logits,
                     self.layer_id,
                 )
+                if overlap_fn is not None:
+                    overlap_fn()
+                return out
             elif TopKOutputChecker.format_is_bypassed(topk_output):
-                return fused_moe_bypassed_piecewise_cuda_graph_impl(
+                out = fused_moe_bypassed_piecewise_cuda_graph_impl(
                     hidden_states,
                     topk_output.router_logits,
                     topk_output.topk_config.top_k,
@@ -1768,14 +1778,23 @@ class FusedMoE(torch.nn.Module):
                     self.layer_id,
                     topk_output.topk_config.allow_routed_experts_capture,
                 )
+                if overlap_fn is not None:
+                    overlap_fn()
+                return out
             else:
                 # Make sure there is torch lib op registration for the whole moe layer
                 return self.forward_impl(
-                    hidden_states, topk_output, pre_quant_input=pre_quant_input
+                    hidden_states,
+                    topk_output,
+                    pre_quant_input=pre_quant_input,
+                    overlap_fn=overlap_fn,
                 )
         else:
             return self.forward_impl(
-                hidden_states, topk_output, pre_quant_input=pre_quant_input
+                hidden_states,
+                topk_output,
+                pre_quant_input=pre_quant_input,
+                overlap_fn=overlap_fn,
             )
 
     def forward_impl(
@@ -1783,6 +1802,7 @@ class FusedMoE(torch.nn.Module):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
         pre_quant_input: Optional[Tuple] = None,
+        overlap_fn: Optional[Callable[[], None]] = None,
     ):
         origin_hidden_states_dim = hidden_states.shape[-1]
         assert self.quant_method is not None
@@ -1803,8 +1823,9 @@ class FusedMoE(torch.nn.Module):
             dwdp_mgr = get_global_dwdp_manager()
             dwdp_mgr.wait_prefetch(self.layer_id)
 
+        local_mapped = bool(cpu_context and cpu_context.get("local_mapped"))
         dispatch_output = self._dispatch_with_pre_quant(
-            hidden_states, topk_output, pre_quant_input
+            hidden_states, topk_output, pre_quant_input, local_mapped=local_mapped
         )
 
         if self._cpu_offload_observe:
@@ -1829,6 +1850,11 @@ class FusedMoE(torch.nn.Module):
             final_hidden_states = final_hidden_states[
                 ..., :origin_hidden_states_dim
             ].contiguous()
+
+        # Run independent main-stream work (e.g. shared experts) before joining
+        # the CPU offload side stream to widen the GPU-CPU overlap window.
+        if overlap_fn is not None:
+            overlap_fn()
 
         if self._cpu_offload_observe:
             diag = None
@@ -1901,10 +1927,18 @@ class FusedMoE(torch.nn.Module):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
         pre_quant_input: Optional[Tuple],
+        local_mapped: bool = False,
     ) -> DispatchOutput:
-        dispatch_output = self.dispatcher.dispatch(
-            hidden_states=hidden_states, topk_output=topk_output
-        )
+        if local_mapped:
+            dispatch_output = self.dispatcher.dispatch(
+                hidden_states=hidden_states,
+                topk_output=topk_output,
+                local_mapped=True,
+            )
+        else:
+            dispatch_output = self.dispatcher.dispatch(
+                hidden_states=hidden_states, topk_output=topk_output
+            )
         if (
             pre_quant_input is not None
             and dispatch_output.format.is_standard()

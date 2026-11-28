@@ -42,6 +42,7 @@ import torch
 
 from sglang.srt.eplb.cpu_offload import trace as _trace
 from sglang.srt.eplb.cpu_offload.static_cold_kernels import (
+    fn_accepts_kwarg,
     gather_static_cold,
     prepare_static_cold,
 )
@@ -944,6 +945,8 @@ class CudaGraphOffloadContext:
         local_expert_lo: int = -1,
         local_expert_hi: int = -1,
         max_hits_override: Optional[int] = None,
+        gpu_lut: Optional[torch.Tensor] = None,
+        routing_scale: float = 1.0,
     ) -> Optional[dict]:
         """Enqueue capturable filtering + D2H + DMA fence + submit.
 
@@ -1039,9 +1042,10 @@ class CudaGraphOffloadContext:
             if _DMA_SUBMIT and (is_static or self._fused_prepare_fn is not None)
             else None
         )
+        local_mapped = False
         if is_static:
             if dma_args is not None and _DIRECT_IN:
-                # 主流只查表。等副流确认有冷专家命中，再读取共享槽里的序号。
+                # Main stream only runs LUT prepare; side stream reads req_seq on hits.
                 dma_args = dict(dma_args, req_seq_dev=0)
             if hidden_states.dtype != torch.bfloat16 or hidden_states.shape != (
                 num_tokens,
@@ -1049,6 +1053,7 @@ class CudaGraphOffloadContext:
             ):
                 raise ValueError("静态冷专家需要与图缓冲宽度一致的 BF16 隐藏状态")
             hidden_states = hidden_states.contiguous()
+            self._last_prepare_local_mapped = False
             fused = (
                 None,
                 prepare_static_cold(
@@ -1059,8 +1064,11 @@ class CudaGraphOffloadContext:
                     stream,
                     dma_args,
                     max_hits=active_max_hits,
+                    gpu_lut=gpu_lut,
+                    routing_scale=routing_scale,
                 ),
             )
+            local_mapped = bool(self._last_prepare_local_mapped)
         else:
             fused = (
                 self._launch_fused_prepare(
@@ -1406,6 +1414,7 @@ class CudaGraphOffloadContext:
             "num_tokens": num_tokens,
             "active_max_hits": active_max_hits,
             "static_cold": is_static,
+            "local_mapped": local_mapped,
             "step_trace_cpu_events": step_cpu_events,
         }
         if is_static:
@@ -1451,6 +1460,30 @@ class CudaGraphOffloadContext:
         # stream in between begin_offload's return and this call (no cross
         # -stream wait needed here — it's the same stream continuing in
         # program order from the earlier submit).
+        want_status_accum = (
+            self._combine_ok_counter is not None
+            and self._combine_fail_counter is not None
+            and self._status_buf is not None
+        )
+        folded_wait_accum = False
+        wait_accum_kwargs = {}
+        if want_status_accum and fn_accepts_kwarg(
+            rm.launch_wait_and_copyout, "ok_counter_dev"
+        ):
+            try:
+                import moe_cpu_engine as _engine
+
+                wait_fn = getattr(
+                    _engine, "cpu_client_cuda_launch_wait_from_dev", None
+                )
+                if wait_fn is None or fn_accepts_kwarg(wait_fn, "ok_counter_dev"):
+                    folded_wait_accum = True
+                    wait_accum_kwargs = {
+                        "ok_counter_dev": int(self._combine_ok_counter.data_ptr()),
+                        "fail_counter_dev": int(self._combine_fail_counter.data_ptr()),
+                    }
+            except ImportError:
+                pass
         try:
             # Copy daemon output into compact_output_buf [active_max_hits, H].
             # We DMA only active_max_hits rows (the same compact size sent in
@@ -1461,6 +1494,7 @@ class CudaGraphOffloadContext:
                 ntokens=active_max_hits,
                 max_spins=self.max_spins,
                 **({"direct_out": True} if _DIRECT_OUT else {}),
+                **wait_accum_kwargs,
                 **remote_trace_kwargs(
                     rm.launch_wait_and_copyout,
                     step_cpu_events.wait_events()
@@ -1478,31 +1512,24 @@ class CudaGraphOffloadContext:
                 f"CPU graph offload launch_wait_and_copyout failed: layer={layer_id}"
             ) from exc
 
-        # Accumulate wait-kernel status into persistent counters.
-        # status_dev is written by wait_from_dev_kernel: 0=OK, else=TIMEOUT.
-        # This kernel is graph-capturable and runs on every replay. Kept on
-        # the offload stream (same stream that just wrote status_dev) so no
-        # extra cross-stream dependency is needed for this step.
-        try:
-            import moe_cpu_engine as _engine
+        # Accumulate wait-kernel status into persistent counters when not folded
+        # directly into wait_from_dev_kernel above (fallback for older engines).
+        if want_status_accum and not folded_wait_accum:
+            try:
+                import moe_cpu_engine as _engine
 
-            if (
-                self._combine_ok_counter is not None
-                and self._combine_fail_counter is not None
-                and self._status_buf is not None
-            ):
                 _engine.cpu_client_cuda_accumulate_wait_status(
                     off_stream_ptr,
                     self._status_dev,
                     int(self._combine_ok_counter.data_ptr()),
                     int(self._combine_fail_counter.data_ptr()),
                 )
-        except Exception as exc:
-            # Without this kernel, timeouts and daemon errors are never counted.
-            self._join_side_stream(torch.cuda.current_stream(), use_side_stream)
-            raise RuntimeError(
-                f"CPU graph offload wait-status accumulation failed: layer={layer_id}"
-            ) from exc
+            except Exception as exc:
+                # Without this kernel, timeouts and daemon errors are never counted.
+                self._join_side_stream(torch.cuda.current_stream(), use_side_stream)
+                raise RuntimeError(
+                    f"CPU graph offload wait-status accumulation failed: layer={layer_id}"
+                ) from exc
 
         # ---- JOIN back onto the main stream ----
         # The combine step below writes into final_hidden_states, which the
@@ -1562,7 +1589,14 @@ class CudaGraphOffloadContext:
                 )
             import moe_cpu_engine as _engine
 
-            rc = _engine.cpu_client_cuda_scatter_add_host_status(
+            scatter_fn = _engine.cpu_client_cuda_scatter_add_host_status
+            scatter_extra = {}
+            if (
+                self._has_any_hit_buf is not None
+                and fn_accepts_kwarg(scatter_fn, "has_hit_dev")
+            ):
+                scatter_extra["has_hit_dev"] = int(self._has_any_hit_buf.data_ptr())
+            rc = scatter_fn(
                 stream=int(ctx["stream"]),
                 src=rm.direct_out_src(),
                 dst=int(final_hidden_states.data_ptr()),
@@ -1570,6 +1604,7 @@ class CudaGraphOffloadContext:
                 status_dev=self._status_dev,
                 max_hits=active_max_hits,
                 H=self.hidden_size,
+                **scatter_extra,
             )
             if rc != 0:
                 raise RuntimeError(f"scatter_add_host_status err={rc}")

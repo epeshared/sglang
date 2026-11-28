@@ -52,10 +52,25 @@ def _ev():
     return e
 
 
-def _enqueue(gctx, layer_id, hidden, ids, weights, local_lo, local_hi, max_hits_override=None):
+def _enqueue(
+    gctx,
+    layer_id,
+    hidden,
+    ids,
+    weights,
+    local_lo,
+    local_hi,
+    max_hits_override=None,
+    gpu_lut=None,
+    routing_scale: float = 1.0,
+):
     kwargs = {}
     if max_hits_override is not None:
         kwargs["max_hits_override"] = int(max_hits_override)
+    if gpu_lut is not None:
+        kwargs["gpu_lut"] = gpu_lut
+    if routing_scale != 1.0:
+        kwargs["routing_scale"] = float(routing_scale)
     context = gctx.begin_offload(
         layer_id,
         hidden,
@@ -72,7 +87,16 @@ def _enqueue(gctx, layer_id, hidden, ids, weights, local_lo, local_hi, max_hits_
     return context
 
 
-def begin_static_cold(runtime, layer_id, hidden, ids, weights, capturing):
+def begin_static_cold(
+    runtime,
+    layer_id,
+    hidden,
+    ids,
+    weights,
+    capturing,
+    gpu_lut=None,
+    routing_scale: float = 1.0,
+):
     if hidden.shape[0] == 0:
         return None
     gctx = get_cuda_graph_offload_ctx()
@@ -91,7 +115,18 @@ def begin_static_cold(runtime, layer_id, hidden, ids, weights, capturing):
         gctx.select_rows(False)
     try:
         return _begin_rows(
-            gctx, layer_id, hidden, ids, weights, lo, hi, capturing, wide, runtime.local_rank
+            gctx,
+            layer_id,
+            hidden,
+            ids,
+            weights,
+            lo,
+            hi,
+            capturing,
+            wide,
+            runtime.local_rank,
+            gpu_lut=gpu_lut,
+            routing_scale=routing_scale,
         )
     except BaseException:
         if wide:
@@ -99,7 +134,20 @@ def begin_static_cold(runtime, layer_id, hidden, ids, weights, capturing):
         raise
 
 
-def _begin_compacted_prefill(gctx, layer_id, hidden, ids, weights, lo, hi, wide, rank, trace, t_begin):
+def _begin_compacted_prefill(
+    gctx,
+    layer_id,
+    hidden,
+    ids,
+    weights,
+    lo,
+    hi,
+    wide,
+    rank,
+    trace,
+    t_begin,
+    routing_scale: float = 1.0,
+):
     if int(rank) not in _COMPACT_LOGGED_RANKS:
         _COMPACT_LOGGED_RANKS.add(int(rank))
         print(
@@ -153,9 +201,12 @@ def _begin_compacted_prefill(gctx, layer_id, hidden, ids, weights, lo, hi, wide,
         lo,
         hi,
         max_hits_override=first_n,
+        routing_scale=routing_scale,
     )
     t_enq0 = _ev() if trace else None
     rest = (c_hidden[first_n:], c_ids[first_n:], c_weights[first_n:], lo, hi) if n_hits > first_n else None
+    # Note: masked_topk_ids stays global here (local_mapped is intentionally False)
+    # so StandardDispatcher remaps all prefill rows through local_expert_mapping.
     ctx = {
         "static_cold": True,
         "gctx": gctx,
@@ -164,6 +215,7 @@ def _begin_compacted_prefill(gctx, layer_id, hidden, ids, weights, lo, hi, wide,
         "first_chunk": first_chunk,
         "compact_prefill": (hit_rows, c_hidden, first_n, rest),
         "wide_rows": wide,
+        "routing_scale": routing_scale,
     }
     if trace:
         ctx["prefill_trace"] = {
@@ -178,7 +230,20 @@ def _begin_compacted_prefill(gctx, layer_id, hidden, ids, weights, lo, hi, wide,
     return ctx
 
 
-def _begin_rows(gctx, layer_id, hidden, ids, weights, lo, hi, capturing, wide, rank=0):
+def _begin_rows(
+    gctx,
+    layer_id,
+    hidden,
+    ids,
+    weights,
+    lo,
+    hi,
+    capturing,
+    wide,
+    rank=0,
+    gpu_lut=None,
+    routing_scale: float = 1.0,
+):
     trace = _PREFILL_TRACE and not capturing
     t_begin = _ev() if trace else None
     if (
@@ -188,16 +253,35 @@ def _begin_rows(gctx, layer_id, hidden, ids, weights, lo, hi, capturing, wide, r
         and isinstance(gctx._static_cold_luts.get(layer_id), torch.Tensor)
     ):
         return _begin_compacted_prefill(
-            gctx, layer_id, hidden, ids, weights, lo, hi, wide, rank, trace, t_begin
+            gctx,
+            layer_id,
+            hidden,
+            ids,
+            weights,
+            lo,
+            hi,
+            wide,
+            rank,
+            trace,
+            t_begin,
+            routing_scale=routing_scale,
         )
     if hidden.shape[0] > gctx.max_tokens:
         if capturing:
             raise ValueError("静态冷专家的解码批量超出了图缓冲容量")
-        # 提前把第 0 块提交到副流，与整批 GPU 热专家并行计算；
-        # GPU 侧的专家映射已屏蔽冷专家，可直接保留原路由。
+        # Overlap chunk 0 on the side stream while GPU hot experts process the
+        # full batch; masked_topk_ids stays global (local_mapped=False).
         first_rows = slice(0, gctx.max_tokens)
         first_chunk = _enqueue(
-            gctx, layer_id, hidden[first_rows], ids[first_rows], weights[first_rows], lo, hi
+            gctx,
+            layer_id,
+            hidden[first_rows],
+            ids[first_rows],
+            weights[first_rows],
+            lo,
+            hi,
+            max_hits_override=gctx.max_tokens,
+            routing_scale=routing_scale,
         )
         t_enq0 = _ev() if trace else None
         # The remaining chunks are only sent at commit time, after the GPU hot
@@ -216,6 +300,7 @@ def _begin_rows(gctx, layer_id, hidden, ids, weights, lo, hi, capturing, wide, r
             "first_chunk": first_chunk,
             "prefill_batches": prefill_batches,
             "wide_rows": wide,
+            "routing_scale": routing_scale,
         }
         if trace:
             ctx["prefill_trace"] = {
@@ -227,7 +312,21 @@ def _begin_rows(gctx, layer_id, hidden, ids, weights, lo, hi, capturing, wide, r
                 "t_clone": t_clone,
             }
         return ctx
-    context = _enqueue(gctx, layer_id, hidden, ids, weights, lo, hi)
+    # Single-chunk decode / CUDA-graph path: clamp active max_hits to batch size
+    # (so bs=1 graphs launch 1 block instead of max_bs blocks and skip empty PCIe
+    # writes) and fuse gpu_lut + routing_scale inside fused_prepare_lut.
+    context = _enqueue(
+        gctx,
+        layer_id,
+        hidden,
+        ids,
+        weights,
+        lo,
+        hi,
+        max_hits_override=hidden.shape[0],
+        gpu_lut=gpu_lut,
+        routing_scale=routing_scale,
+    )
     context.update(gctx=gctx, capturing=capturing, wide_rows=wide)
     if trace:
         t_enq0 = _ev()
@@ -316,6 +415,7 @@ def _commit_rows(context, output):
             _flush_prefill_trace(pt, layer_id, t_commit_start, t_commit_start, [], n_chunks_override=0)
         return output
 
+    routing_scale = float(context.get("routing_scale", 1.0))
     compact = context.get("compact_prefill")
     if compact is not None:
         hit_rows, c_hidden, first_n, rest = compact
@@ -338,6 +438,7 @@ def _commit_rows(context, output):
                     lo,
                     hi,
                     max_hits_override=chunk_len,
+                    routing_scale=routing_scale,
                 )
                 t_enq = _ev() if pt is not None else None
                 gctx.commit_offload(chunk, c_out[first_n + start : first_n + end])
@@ -367,13 +468,25 @@ def _commit_rows(context, output):
     gctx.commit_offload(context["first_chunk"], output[first_rows])
     t_c0_end = _ev() if pt is not None else None
     rest_events = []
-    # 每块 commit_offload 内部已将副流 join 回主流并在主流完成 scatter-add，
-    # 下一块的 _enqueue 排在主流其后，因此无需在块间做主机同步；整层末尾核对一次失败计数。
+    # Each chunk commit joins the side stream onto main stream before scatter-add,
+    # so subsequent _enqueue calls serialize cleanly without per-chunk host sync;
+    # validate the cumulative fail counter once at the end of the layer.
     # `batches` holds only the rows after the first chunk (copied in begin).
     for start in range(0, hidden.shape[0], gctx.max_tokens):
         rows = slice(start, start + gctx.max_tokens)
         out_rows = slice(gctx.max_tokens + start, gctx.max_tokens + start + gctx.max_tokens)
-        chunk = _enqueue(gctx, layer_id, hidden[rows], ids[rows], weights[rows], lo, hi)
+        chunk_hidden = hidden[rows]
+        chunk = _enqueue(
+            gctx,
+            layer_id,
+            chunk_hidden,
+            ids[rows],
+            weights[rows],
+            lo,
+            hi,
+            max_hits_override=chunk_hidden.shape[0],
+            routing_scale=routing_scale,
+        )
         t_enq = _ev() if pt is not None else None
         gctx.commit_offload(chunk, output[out_rows])
         if pt is not None:

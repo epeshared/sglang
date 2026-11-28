@@ -71,6 +71,8 @@ def begin_cpu_offload(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
+    gpu_lut: Optional[torch.Tensor] = None,
+    routing_scale: float = 1.0,
 ) -> Optional[dict]:
     """Mode-B opt-in hook.
 
@@ -93,7 +95,14 @@ def begin_cpu_offload(
         from sglang.srt.eplb.cpu_offload.static_cold_dispatch import begin_static_cold
 
         return begin_static_cold(
-            runtime, layer_id, hidden_states, topk_ids, topk_weights, capturing
+            runtime,
+            layer_id,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            capturing,
+            gpu_lut=gpu_lut,
+            routing_scale=routing_scale,
         )
     if capturing:
         if _MOE_TRACE:
