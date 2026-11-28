@@ -4632,8 +4632,14 @@ def _load_real_kv_seed(path: str) -> dict:
     if cached is not None:
         return cached
     data = torch.load(path, map_location="cpu", weights_only=True)
-    if not isinstance(data, dict) or data.get("schema_version") != 1:
-        raise ValueError(f"Unsupported real KV seed schema in {path!r}")
+    if not isinstance(data, dict):
+        raise ValueError(f"Real KV seed {path!r} must be a dict")
+    version = int(data.get("schema_version", 0))
+    if version != 2:
+        raise ValueError(
+            f"Unsupported real KV seed schema_version={version} in {path!r} "
+            "(expected schema_version=2 with exact doc_lens; regenerate seed with MODE=make_seed)"
+        )
     required = (
         "page_size",
         "kv_bytes_per_tok",
@@ -4641,6 +4647,8 @@ def _load_real_kv_seed(path: str) -> dict:
         "swa_window",
         "num_full_layers",
         "num_swa_layers",
+        "doc_lens",
+        "doc_pages",
         "full_kv",
         "full_index_k",
         "swa_kv",
@@ -4649,12 +4657,26 @@ def _load_real_kv_seed(path: str) -> dict:
     missing = [k for k in required if k not in data]
     if missing:
         raise ValueError(f"Real KV seed {path!r} missing keys: {missing}")
+    doc_lens = [int(x) for x in data["doc_lens"]]
+    doc_pages = [int(x) for x in data["doc_pages"]]
+    num_docs = int(data["swa_kv"].shape[1])
+    if len(doc_lens) != num_docs or len(doc_pages) != num_docs:
+        raise ValueError(
+            f"Real KV seed {path!r} doc metadata mismatch: "
+            f"len(doc_lens)={len(doc_lens)}, len(doc_pages)={len(doc_pages)}, swa_docs={num_docs}"
+        )
+    if sum(doc_pages) != int(data["full_kv"].shape[1]):
+        raise ValueError(
+            f"Real KV seed {path!r} sum(doc_pages)={sum(doc_pages)} != "
+            f"full_kv pages={int(data['full_kv'].shape[1])}"
+        )
     _REAL_KV_SEED_CACHE[path] = data
     logger.info(
-        "[real_kv_seed] loaded %s (pages=%d, docs=%d, full_layers=%d, swa_layers=%d, dtype=%s)",
+        "[real_kv_seed] loaded %s (schema=v2, pages=%d, docs=%d, doc_lens=%s, full_layers=%d, swa_layers=%d, dtype=%s)",
         path,
         int(data["full_kv"].shape[1]),
-        int(data["swa_kv"].shape[1]),
+        num_docs,
+        doc_lens,
         int(data["num_full_layers"]),
         int(data["num_swa_layers"]),
         data.get("kv_dtype", ""),
@@ -4675,9 +4697,10 @@ def _maybe_seed_fake_pd_prebuilt_batch(scheduler, new_batch: ScheduleBatch) -> N
     """Populate newly admitted Fake-PD requests with real SWA+FP8 KV pages.
 
     Opt-in via ``SGLANG_FAKE_PD_SEED_KV_PATH`` (zero overhead when unset).
-    Uses deterministic cyclic page rotation per request across all TP ranks so
-    requests share zero physical prefix slots while reproducing realistic
-    non-zero KV attention and natural MoE routing distributions.
+    Selects a seed document from the matching length bucket (exact RoPE
+    positions across ``full_kv``, ``full_index_k``, and ``swa_kv``) and copies
+    its pages in contiguous native order so decode attention and MoE routing
+    reproduce natural long-context distributions.
     """
     seed_path = os.environ.get("SGLANG_FAKE_PD_SEED_KV_PATH", "").strip()
     if not seed_path or not new_batch.reqs:
@@ -4720,8 +4743,13 @@ def _maybe_seed_fake_pd_prebuilt_batch(scheduler, new_batch: ScheduleBatch) -> N
     full_idx_seed = seed["full_index_k"]
     swa_kv_seed = seed["swa_kv"]
     doc_tail_ids = seed["doc_tail_token_ids"]
-    total_seed_pages = int(full_kv_seed.shape[1])
-    num_docs = int(swa_kv_seed.shape[1])
+    doc_lens = [int(x) for x in seed["doc_lens"]]
+    doc_pages = [int(x) for x in seed["doc_pages"]]
+    doc_offsets: list[int] = []
+    acc = 0
+    for p in doc_pages:
+        doc_offsets.append(acc)
+        acc += p
     seed_swa_window = int(swa_kv_seed.shape[2])
 
     req_to_token = scheduler.req_to_token_pool.req_to_token
@@ -4731,10 +4759,14 @@ def _maybe_seed_fake_pd_prebuilt_batch(scheduler, new_batch: ScheduleBatch) -> N
     rope_store = getattr(inner_model, "rope_store", None) if inner_model is not None else None
 
     counter = int(getattr(scheduler, "_fake_pd_seed_counter", 0))
+    bucket_counters = getattr(scheduler, "_fake_pd_seed_bucket_counters", None)
+    if bucket_counters is None:
+        bucket_counters = {}
+        scheduler._fake_pd_seed_bucket_counters = bucket_counters
+
     for req in new_batch.reqs:
         if not _is_fake_pd_request(scheduler, req):
             continue
-        seed_idx = counter
         counter += 1
 
         ridx = int(req.kv.req_pool_idx)
@@ -4744,32 +4776,65 @@ def _maybe_seed_fake_pd_prebuilt_batch(scheduler, new_batch: ScheduleBatch) -> N
         full_slots = req_to_token[ridx, :seq_len].to(torch.int64)
         n_full_pages = seq_len // page_size
         rem = seq_len % page_size
-        doc_id = seed_idx % num_docs
-        # Prime stride (97) rotates page order per request without aliasing docs.
-        shift = (seed_idx * 97) % total_seed_pages
+
+        # Match the closest seed length bucket (preferring docs >= seq_len on ties).
+        min_diff = min(abs(dl - seq_len) for dl in doc_lens)
+        candidates = [i for i, dl in enumerate(doc_lens) if abs(dl - seq_len) == min_diff]
+        ge_candidates = [i for i in candidates if doc_lens[i] >= seq_len]
+        if ge_candidates:
+            candidates = ge_candidates
+        bucket_key = doc_lens[candidates[0]]
+        b_idx = int(bucket_counters.get(bucket_key, 0))
+        bucket_counters[bucket_key] = b_idx + 1
+        doc_id = candidates[b_idx % len(candidates)]
+        doc_len = doc_lens[doc_id]
+        doc_offset = doc_offsets[doc_id]
+        doc_n_pages = doc_pages[doc_id]
+
+        if doc_len != seq_len:
+            warned = getattr(scheduler, "_fake_pd_seed_len_warned", None)
+            if warned is None:
+                warned = set()
+                scheduler._fake_pd_seed_len_warned = warned
+            if (seq_len, doc_len) not in warned:
+                warned.add((seq_len, doc_len))
+                logger.warning(
+                    "[real_kv_seed] seq_len=%d does not match nearest seed doc_len=%d "
+                    "(RoPE positions differ by %+d)",
+                    seq_len,
+                    doc_len,
+                    seq_len - doc_len,
+                )
 
         if n_full_pages > 0:
             tgt_pages = (full_slots[: n_full_pages * page_size : page_size] // page_size).to(
                 torch.int64
             )
-            src_pages = (torch.arange(n_full_pages, dtype=torch.int64) + shift) % total_seed_pages
+            contiguous_fit = n_full_pages <= doc_n_pages
+            src_pages = (
+                None
+                if contiguous_fit
+                else doc_offset + (torch.arange(n_full_pages, dtype=torch.int64) % doc_n_pages)
+            )
             for layer_i in range(num_full_layers):
                 dst_kv = full_kv_pool.kv_buffer[layer_i].view(torch.uint8)
                 num_buf_pages = int(dst_kv.shape[0]) // page_size
                 dst_pages = dst_kv[: num_buf_pages * page_size].reshape(
                     num_buf_pages, page_size, kv_bytes
                 )
-                dst_pages[tgt_pages] = full_kv_seed[layer_i].index_select(0, src_pages).to(
-                    device=dst_kv.device, non_blocking=True
-                )
                 dst_idx = full_kv_pool.index_key_cache.buffer[layer_i].view(torch.uint8)
-                dst_idx[tgt_pages] = full_idx_seed[layer_i].index_select(0, src_pages).to(
-                    device=dst_idx.device, non_blocking=True
-                )
+                if contiguous_fit:
+                    src_kv = full_kv_seed[layer_i, doc_offset : doc_offset + n_full_pages]
+                    src_idx = full_idx_seed[layer_i, doc_offset : doc_offset + n_full_pages]
+                else:
+                    src_kv = full_kv_seed[layer_i].index_select(0, src_pages)
+                    src_idx = full_idx_seed[layer_i].index_select(0, src_pages)
+                dst_pages[tgt_pages] = src_kv.to(device=dst_kv.device, non_blocking=True)
+                dst_idx[tgt_pages] = src_idx.to(device=dst_idx.device, non_blocking=True)
 
         if rem > 0:
             rem_slots = full_slots[n_full_pages * page_size : seq_len]
-            tail_src_page = (shift + n_full_pages) % total_seed_pages
+            tail_src_page = doc_offset + (n_full_pages % doc_n_pages)
             tgt_tail_page = (rem_slots[0] // page_size).to(torch.int64)
             for layer_i in range(num_full_layers):
                 dst_kv_flat = full_kv_pool.kv_buffer[layer_i].view(torch.uint8).reshape(
@@ -4804,8 +4869,9 @@ def _maybe_seed_fake_pd_prebuilt_batch(scheduler, new_batch: ScheduleBatch) -> N
         tail_ids = doc_tail_ids[doc_id]
         n_tail = int(tail_ids.numel())
         if n_tail > 0:
-            max_wave = min(16, max(1, n_tail - 8))
-            pick = n_tail - 1 - ((seed_idx // num_docs) % max_wave)
+            # Always seed the exact step-0 continuation token matching the KV tail;
+            # non-zero sampling temperature diverges concurrent requests from step 1.
+            pick = n_tail - 1
             if len(req.output_ids) > 0:
                 req.output_ids[-1] = int(tail_ids[pick].item())
             if engram_hasher is not None:

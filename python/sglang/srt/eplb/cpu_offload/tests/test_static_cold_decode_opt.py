@@ -727,7 +727,7 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
         self.assertEqual(captured["max_tokens"], 160)
         self.assertEqual(captured["max_hits"], 160)
 
-    def test_real_kv_seed_dump_and_fake_pd_cyclic_scatter_roundtrip(self):
+    def test_real_kv_seed_dump_and_fake_pd_exact_contiguous_bucket_roundtrip(self):
         from sglang.srt.disaggregation import decode as disagg_decode
         from sglang.srt.eplb.cpu_offload import runner_hooks
 
@@ -738,9 +738,11 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
         n_swa_layers = 3
         swa_win = 128
 
-        # Build mock SWAKVPool for dumping 2 sequential docs (each 256 prompt tokens = 4 pages).
-        full_pages_cap = 20
-        swa_slots_cap = 600
+        # Build mock SWAKVPool for dumping 4 sequential docs across 2 length buckets:
+        #   - 2 long non-64-aligned docs: prompt_len=288 (256+32 -> 4 full + 1 partial page, rem=32, like 100K!)
+        #   - 2 short 64-aligned docs: prompt_len=128 (2 full pages, rem=0, like 1K!)
+        full_pages_cap = 32
+        swa_slots_cap = 900
         full_kv_bufs = [
             torch.zeros((full_pages_cap * page_size, 1, kv_bytes), dtype=torch.uint8)
             for _ in range(n_full_layers)
@@ -753,28 +755,33 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
             torch.zeros((swa_slots_cap, 1, kv_bytes), dtype=torch.uint8)
             for _ in range(n_swa_layers)
         ]
-        full_to_swa = torch.full((full_pages_cap * page_size,), -1, dtype=torch.int64)
+        full_to_swa = torch.zeros((full_pages_cap * page_size,), dtype=torch.int64)
         req_to_token = torch.zeros((8, 512), dtype=torch.int32)
 
-        def populate_doc(ridx, page_start, swa_start, tag, slen=257):
+        def populate_doc(ridx, page_start, swa_start, tag, prompt_len):
+            slen = prompt_len + 1
+            n_pages = (prompt_len + page_size - 1) // page_size
             slots = torch.arange(
                 page_start * page_size, page_start * page_size + slen, dtype=torch.int32
             )
             req_to_token[ridx, :slen] = slots
-            for p_rel in range(4):
+            for p_rel in range(n_pages):
                 p_abs = page_start + p_rel
+                valid_in_page = min(page_size, prompt_len - p_rel * page_size)
                 for l in range(n_full_layers):
-                    full_kv_bufs[l][p_abs * page_size : (p_abs + 1) * page_size] = (
-                        tag * 10 + p_rel + l
-                    )
-                    full_idx_bufs[l][p_abs] = tag * 20 + p_rel + l
-            # Older slots outside the live SWA window are evicted (0); only the live tail maps to SWA.
-            full_to_swa[slots[:-swa_win].long()] = 0
-            tail_slots = slots[-swa_win:].long()
-            swa_targets = torch.arange(swa_start, swa_start + swa_win, dtype=torch.int64)
-            full_to_swa[tail_slots] = swa_targets
+                    full_kv_bufs[l][
+                        p_abs * page_size : p_abs * page_size + valid_in_page
+                    ] = (tag * 10 + p_rel + l) % 250 + 1
+                    full_idx_bufs[l][p_abs] = (tag * 20 + p_rel + l) % 250 + 1
+            # Prompt tail [prompt_len - swa_win : prompt_len] + decode slot are live in SWA;
+            # older positions are evicted (0).
+            full_to_swa[slots[: max(0, prompt_len - swa_win)].long()] = 0
+            live_len = min(slen, swa_win + 1)
+            live_slots = slots[slen - live_len : slen].long()
+            swa_targets = torch.arange(swa_start, swa_start + live_len, dtype=torch.int64)
+            full_to_swa[live_slots] = swa_targets
             for l in range(n_swa_layers):
-                for pos in range(swa_win):
+                for pos in range(live_len):
                     swa_kv_bufs[l][swa_start + pos] = (tag * 30 + l + (pos % 17)) % 250 + 1
 
         kv_pool = SimpleNamespace(
@@ -799,76 +806,81 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
         mode_dec = SimpleNamespace(is_extend=lambda: False, is_decode=lambda: True)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            seed_file = str(Path(tmpdir) / "seed_fp8.pt")
+            seed_file = str(Path(tmpdir) / "seed_fp8_v2.pt")
             runner_hooks._REAL_KV_SEED_DUMPER.reset()
             env = {
                 "SGLANG_DUMP_REAL_KV_SEED_PATH": seed_file,
-                "SGLANG_DUMP_REAL_KV_SEED_DOCS": "2",
-                "SGLANG_DUMP_REAL_KV_SEED_MIN_LEN": "256",
+                "SGLANG_DUMP_REAL_KV_SEED_DOCS": "4",
+                "SGLANG_DUMP_REAL_KV_SEED_MIN_LEN": "128",
                 "SGLANG_DUMP_REAL_KV_SEED_SWA_WINDOW": str(swa_win),
             }
+            doc_specs = [
+                # (page_start, swa_start, tag, prompt_len, chunks, start_tok, gen_tok)
+                (1, 10, 1, 288, (160, 128), 1000, 2001),
+                (7, 160, 2, 288, (288,), 3000, 4001),
+                (13, 310, 3, 128, (128,), 5000, 6001),
+                (17, 460, 4, 128, (128,), 7000, 8001),
+            ]
             with patch.dict(os.environ, env, clear=False):
-                # Doc 0 across 2 chunks (128 + 128), reusing req_pool_idx=0, then 2 decode steps.
-                populate_doc(0, page_start=1, swa_start=10, tag=1)
-                for plen, start_tok in ((0, 1000), (128, 1128)):
-                    fb = SimpleNamespace(
-                        forward_mode=mode_ext,
-                        req_pool_indices=torch.tensor([0]),
-                        extend_seq_lens=torch.tensor([128]),
-                        extend_prefix_lens=torch.tensor([plen]),
-                        input_ids=torch.arange(start_tok, start_tok + 128, dtype=torch.int64),
-                    )
-                    with runner_hooks.forward_scope(fb):
-                        pass
-                    runner_hooks.finish_forward(runner)
-                for step_tok, slen in ((2001, 257), (2002, 258)):
-                    fb = SimpleNamespace(
-                        forward_mode=mode_dec,
-                        req_pool_indices=torch.tensor([0]),
-                        seq_lens=torch.tensor([slen]),
-                        input_ids=torch.tensor([step_tok], dtype=torch.int64),
-                    )
-                    with runner_hooks.forward_scope(fb):
-                        pass
-                    runner_hooks.finish_forward(runner)
-                self.assertFalse(os.path.exists(seed_file))
-
-                # Doc 1 reuses req_pool_idx=0 (sequential single-concurrency prefill).
-                populate_doc(0, page_start=6, swa_start=200, tag=2)
-                fb_ext1 = SimpleNamespace(
-                    forward_mode=mode_ext,
-                    req_pool_indices=torch.tensor([0]),
-                    extend_seq_lens=torch.tensor([256]),
-                    extend_prefix_lens=torch.tensor([0]),
-                    input_ids=torch.arange(3000, 3256, dtype=torch.int64),
-                )
-                with runner_hooks.forward_scope(fb_ext1):
-                    pass
-                runner_hooks.finish_forward(runner)
-                fb_dec1 = SimpleNamespace(
-                    forward_mode=mode_dec,
-                    req_pool_indices=torch.tensor([0]),
-                    seq_lens=torch.tensor([257]),
-                    input_ids=torch.tensor([4001], dtype=torch.int64),
-                )
-                with runner_hooks.forward_scope(fb_dec1):
-                    pass
-                runner_hooks.finish_forward(runner)
+                for p0, s0, tag, plen_tot, chunks, tok0, gen_tok in doc_specs:
+                    populate_doc(0, page_start=p0, swa_start=s0, tag=tag, prompt_len=plen_tot)
+                    prefix = 0
+                    for clen in chunks:
+                        fb = SimpleNamespace(
+                            forward_mode=mode_ext,
+                            req_pool_indices=torch.tensor([0]),
+                            extend_seq_lens=torch.tensor([clen]),
+                            extend_prefix_lens=torch.tensor([prefix]),
+                            input_ids=torch.arange(
+                                tok0 + prefix, tok0 + prefix + clen, dtype=torch.int64
+                            ),
+                        )
+                        with runner_hooks.forward_scope(fb):
+                            pass
+                        runner_hooks.finish_forward(runner)
+                        prefix += clen
+                    for step_idx, dt in enumerate((gen_tok, gen_tok + 1)):
+                        fb = SimpleNamespace(
+                            forward_mode=mode_dec,
+                            req_pool_indices=torch.tensor([0]),
+                            seq_lens=torch.tensor([plen_tot + 1 + step_idx]),
+                            input_ids=torch.tensor([dt], dtype=torch.int64),
+                        )
+                        with runner_hooks.forward_scope(fb):
+                            pass
+                        runner_hooks.finish_forward(runner)
                 self.assertTrue(os.path.exists(seed_file))
 
             saved = torch.load(seed_file, map_location="cpu", weights_only=True)
-            self.assertEqual(saved["schema_version"], 1)
-            self.assertEqual(saved["doc_pages"], [4, 4])
-            self.assertEqual(tuple(saved["full_kv"].shape), (n_full_layers, 8, page_size, kv_bytes))
-            self.assertEqual(tuple(saved["full_index_k"].shape), (n_full_layers, 8, idx_bytes))
-            self.assertEqual(tuple(saved["swa_kv"].shape), (n_swa_layers, 2, swa_win, kv_bytes))
-            self.assertEqual(tuple(saved["doc_tail_token_ids"].shape), (2, 64))
+            self.assertEqual(saved["schema_version"], 2)
+            self.assertEqual(saved["doc_lens"], [288, 288, 128, 128])
+            # 288 -> ceil(288/64)=5 pages (4 full + 32 rem); 128 -> 2 pages. Total = 14 pages.
+            self.assertEqual(saved["doc_pages"], [5, 5, 2, 2])
+            self.assertEqual(tuple(saved["full_kv"].shape), (n_full_layers, 14, page_size, kv_bytes))
+            self.assertEqual(tuple(saved["full_index_k"].shape), (n_full_layers, 14, idx_bytes))
+            self.assertEqual(tuple(saved["swa_kv"].shape), (n_swa_layers, 4, swa_win, kv_bytes))
+            self.assertEqual(tuple(saved["doc_tail_token_ids"].shape), (4, 64))
+            # Verify partial tail page of doc 0 (index 4): [:32] non-zero, [32:64] zero-padded.
+            self.assertTrue(torch.all(saved["full_kv"][:, 4, :32] > 0))
+            self.assertTrue(torch.all(saved["full_kv"][:, 4, 32:] == 0))
+            # Verify SWA captured exact prompt tail [prompt_len - swa_win : prompt_len] (delta=0).
+            self.assertTrue(
+                torch.equal(saved["swa_kv"][0, 0], swa_kv_bufs[0][10 : 10 + swa_win, 0])
+            )
             self.assertEqual(int(saved["doc_tail_token_ids"][0, -1].item()), 2001)
-            self.assertEqual(int(saved["doc_tail_token_ids"][1, -1].item()), 4001)
+            self.assertEqual(int(saved["doc_tail_token_ids"][2, -1].item()), 6001)
 
-            # Now test Fake-PD cyclic scatter onto 3 admitted requests (lengths 256, 300, 320).
-            dst_full_pages = 30
-            dst_swa_slots = 600
+            # Verify stale schema_version=1 file is rejected cleanly.
+            v1_file = str(Path(tmpdir) / "stale_v1.pt")
+            torch.save({**saved, "schema_version": 1}, v1_file)
+            disagg_decode._REAL_KV_SEED_CACHE.clear()
+            with self.assertRaises(ValueError):
+                disagg_decode._load_real_kv_seed(v1_file)
+
+            # Test Fake-PD contiguous zero-shift bucketed scatter onto 5 requests:
+            # 3 long (288 -> docs 0, 1, 0) + 2 short (128 -> docs 2, 3).
+            dst_full_pages = 40
+            dst_swa_slots = 900
             dst_full_kv = [
                 torch.zeros((dst_full_pages * page_size, 1, kv_bytes), dtype=torch.uint8)
                 for _ in range(n_full_layers)
@@ -885,11 +897,17 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
             dst_req_to_tok = torch.zeros((8, 512), dtype=torch.int32)
 
             reqs = []
-            specs = [(0, 256, 1, 10), (1, 300, 6, 200), (2, 320, 12, 400)]
-            for ridx, slen, p0, s0 in specs:
+            # (ridx, seq_len, dst_page0, dst_swa0, expected_doc_id, expected_doc_offset)
+            specs = [
+                (0, 288, 1, 10, 0, 0),
+                (1, 288, 7, 150, 1, 5),
+                (2, 128, 13, 300, 2, 10),
+                (3, 288, 16, 450, 0, 0),
+                (4, 128, 22, 600, 3, 12),
+            ]
+            for ridx, slen, p0, s0, _, _ in specs:
                 slots = torch.arange(p0 * page_size, p0 * page_size + slen, dtype=torch.int32)
                 dst_req_to_tok[ridx, :slen] = slots
-                # Map last 100 tokens to live SWA slots, leaving older slots at -1.
                 tail_s = slots[-100:].long()
                 dst_f2s[tail_s] = torch.arange(s0, s0 + 100, dtype=torch.int64)
                 reqs.append(
@@ -933,7 +951,7 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
             )
             new_batch = SimpleNamespace(
                 reqs=reqs,
-                req_pool_indices=torch.tensor([0, 1, 2], dtype=torch.int64),
+                req_pool_indices=torch.tensor([0, 1, 2, 3, 4], dtype=torch.int64),
             )
 
             disagg_decode._REAL_KV_SEED_CACHE.clear()
@@ -949,17 +967,15 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
                 disagg_decode._reset_prebuilt_indexpool_tail_keys(scheduler, new_batch)
                 disagg_decode._maybe_seed_fake_pd_prebuilt_batch(scheduler, new_batch)
 
-            self.assertEqual(reset_calls, [[0, 1, 2]])
-            self.assertEqual(scheduler._fake_pd_seed_counter, 3)
+            self.assertEqual(reset_calls, [[0, 1, 2, 3, 4]])
+            self.assertEqual(scheduler._fake_pd_seed_counter, 5)
 
-            # Verify cyclic page rotation: req 0 shift=0, req 1 shift=97%8=1, req 2 shift=194%8=2.
-            for seed_idx, (ridx, slen, p0, s0) in enumerate(specs):
-                shift = (seed_idx * 97) % 8
-                doc_id = seed_idx % 2
+            # Verify EXACT contiguous page copy (shift == 0) from matched length bucket.
+            for idx_req, (ridx, slen, p0, s0, doc_id, doc_off) in enumerate(specs):
                 n_full = slen // page_size
                 rem = slen % page_size
                 for j in range(n_full):
-                    src_p = (shift + j) % 8
+                    src_p = doc_off + j
                     tgt_p = p0 + j
                     for l in range(n_full_layers):
                         self.assertTrue(
@@ -972,7 +988,7 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
                             torch.equal(dst_full_idx[l][tgt_p], saved["full_index_k"][l, src_p])
                         )
                 if rem > 0:
-                    tail_src_p = (shift + n_full) % 8
+                    tail_src_p = doc_off + n_full
                     rem_start = (p0 + n_full) * page_size
                     for l in range(n_full_layers):
                         self.assertTrue(
@@ -981,7 +997,12 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
                                 saved["full_kv"][l, tail_src_p, :rem],
                             )
                         )
-                # SWA slots received last 100 tokens of doc_id's swa_kv; slot 0 stays zero!
+                        self.assertTrue(
+                            torch.equal(
+                                dst_full_idx[l][p0 + n_full],
+                                saved["full_index_k"][l, tail_src_p],
+                            )
+                        )
                 for l in range(n_swa_layers):
                     self.assertTrue(
                         torch.equal(
@@ -990,20 +1011,15 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
                         )
                     )
                     self.assertTrue(torch.all(dst_swa_kv[l][0] == 0))
-                # MRoPE positions populated linearly.
                 self.assertEqual(int(rope_buf[p0 * page_size + slen - 1, 0].item()), slen - 1)
-
-            # Distinct realistic start tokens & oldest-first Engram history.
-            self.assertEqual(reqs[0].output_ids[-1], int(saved["doc_tail_token_ids"][0, -1].item()))
-            self.assertEqual(reqs[1].output_ids[-1], int(saved["doc_tail_token_ids"][1, -1].item()))
-            # Req 2 is wave 1 of doc 0 -> offset -2 (distinct from req 0's -1!).
-            self.assertEqual(reqs[2].output_ids[-1], int(saved["doc_tail_token_ids"][0, -2].item()))
-            self.assertEqual(
-                engram_hist[0].tolist(), saved["doc_tail_token_ids"][0, -3:-1].tolist()
-            )
-            self.assertEqual(
-                engram_hist[2].tolist(), saved["doc_tail_token_ids"][0, -4:-2].tolist()
-            )
+                # Exact step-0 continuation token and Engram history matching doc_id tail.
+                self.assertEqual(
+                    reqs[idx_req].output_ids[-1], int(saved["doc_tail_token_ids"][doc_id, -1].item())
+                )
+                self.assertEqual(
+                    engram_hist[ridx].tolist(),
+                    saved["doc_tail_token_ids"][doc_id, -3:-1].tolist(),
+                )
 
     def test_real_kv_seed_dump_non_64_aligned_slen_uses_live_swa_window(self):
         from sglang.srt.eplb.cpu_offload import runner_hooks
@@ -1014,10 +1030,11 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
         n_full_layers = 2
         n_swa_layers = 2
         swa_win = 128
-        # Non-64-aligned length: 289 prompt + 1 decode = 290.
-        # n_pages = (290 - 1) // 64 = 4 -> total_tok = 256, leaving 34 live tokens past total_tok.
-        # Live SWA window covers positions [162, 290); positions [0, 162) are evicted (mapping == 0).
-        slen = 290
+        # Non-64-aligned prompt length: 289 prompt + 1 decode = slen 290.
+        # n_pages = ceil(289 / 64) = 5 (4 full + 33 rem).
+        # Prompt SWA tail covers positions [161, 289); positions [0, 161) are evicted (mapping == 0).
+        prompt_len = 289
+        slen = prompt_len + 1
         full_pages_cap = 10
         swa_slots_cap = 300
 
@@ -1038,23 +1055,27 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
 
         slots = torch.arange(page_size, page_size + slen, dtype=torch.int32)
         req_to_token[0, :slen] = slots
-        for p_rel in range(4):
+        for p_rel in range(5):
             p_abs = 1 + p_rel
+            valid_in_page = min(page_size, prompt_len - p_rel * page_size)
             for l in range(n_full_layers):
-                full_kv_bufs[l][p_abs * page_size : (p_abs + 1) * page_size] = 10 + p_rel + l
+                full_kv_bufs[l][
+                    p_abs * page_size : p_abs * page_size + valid_in_page
+                ] = 10 + p_rel + l
                 full_idx_bufs[l][p_abs] = 20 + p_rel + l
 
-        # Only [slen - swa_win : slen] has non-zero SWA slots; evicted slots map to 0 (zero buffer).
+        # Positions [prompt_len - swa_win : slen] are live in SWA; evicted slots map to 0.
         swa_start = 20
-        live_tail_slots = slots[slen - swa_win : slen].long()
-        swa_targets = torch.arange(swa_start, swa_start + swa_win, dtype=torch.int64)
-        full_to_swa[live_tail_slots] = swa_targets
+        live_slots = slots[prompt_len - swa_win : slen].long()
+        swa_targets = torch.arange(swa_start, swa_start + swa_win + 1, dtype=torch.int64)
+        full_to_swa[live_slots] = swa_targets
         expected_swa = torch.zeros((n_swa_layers, swa_win, kv_bytes), dtype=torch.uint8)
         for l in range(n_swa_layers):
-            for pos in range(swa_win):
+            for pos in range(swa_win + 1):
                 val = ((l + 1) * 40 + pos) % 250 + 1
                 swa_kv_bufs[l][swa_start + pos] = val
-                expected_swa[l, pos] = val
+                if pos < swa_win:
+                    expected_swa[l, pos] = val
 
         kv_pool = SimpleNamespace(
             page_size=page_size,
@@ -1089,9 +1110,9 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
                 fb_ext = SimpleNamespace(
                     forward_mode=mode_ext,
                     req_pool_indices=torch.tensor([0]),
-                    extend_seq_lens=torch.tensor([slen - 1]),
+                    extend_seq_lens=torch.tensor([prompt_len]),
                     extend_prefix_lens=torch.tensor([0]),
-                    input_ids=torch.arange(5000, 5000 + slen - 1, dtype=torch.int64),
+                    input_ids=torch.arange(5000, 5000 + prompt_len, dtype=torch.int64),
                 )
                 with runner_hooks.forward_scope(fb_ext):
                     pass
@@ -1108,9 +1129,14 @@ class TestRunnerHooksMaxHitsAndRealKvSeed(unittest.TestCase):
                 runner_hooks.finish_forward(runner)
 
             saved = torch.load(seed_file, map_location="cpu", weights_only=True)
-            self.assertEqual(saved["doc_pages"], [4])
+            self.assertEqual(saved["schema_version"], 2)
+            self.assertEqual(saved["doc_lens"], [prompt_len])
+            self.assertEqual(saved["doc_pages"], [5])
             self.assertEqual(saved["swa_window"], swa_win)
-            # Every single captured SWA row must match the live [162, 290) window with zero evicted rows.
+            # Partial tail page (index 4): [:33] real bytes, [33:64] zeros.
+            self.assertTrue(torch.all(saved["full_kv"][:, 4, :33] > 0))
+            self.assertTrue(torch.all(saved["full_kv"][:, 4, 33:] == 0))
+            # Captured SWA matches exact prompt tail [161, 289) with zero evicted rows.
             self.assertTrue(torch.equal(saved["swa_kv"][:, 0], expected_swa))
             self.assertTrue(torch.all(saved["swa_kv"] > 0))
 

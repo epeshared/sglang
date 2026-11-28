@@ -545,7 +545,8 @@ class _RealKvSeedDumper:
         for i, (ridx, slen) in enumerate(zip(ridxs, slens)):
             ridx = int(ridx)
             slen = int(slen)
-            if ridx not in self.pending_tail_tokens or slen < min_len:
+            prompt_len = slen - 1
+            if ridx not in self.pending_tail_tokens or prompt_len < min_len:
                 continue
             tail = self.pending_tail_tokens.pop(ridx)
             if input_ids is not None and i < int(input_ids.shape[0]):
@@ -557,41 +558,80 @@ class _RealKvSeedDumper:
             else:
                 tail = tail[-_TAIL_TOKENS_LEN:]
 
-            n_pages = (slen - 1) // page_size
+            n_full = prompt_len // page_size
+            rem = prompt_len % page_size
+            n_pages = n_full + (1 if rem > 0 else 0)
             if n_pages <= 0:
                 continue
             if not synced and req_to_token.is_cuda:
                 torch.cuda.synchronize()
                 synced = True
 
-            total_tok = n_pages * page_size
             live_full_slots = req_to_token[ridx, :slen].to(torch.int64)
-            full_slots = live_full_slots[:total_tok]
-            full_pages = (full_slots[::page_size] // page_size).to(torch.int64)
+            prompt_slots = live_full_slots[:prompt_len]
+            full_pages = (
+                (prompt_slots[: n_full * page_size : page_size] // page_size).to(
+                    torch.int64
+                )
+                if n_full > 0
+                else None
+            )
+            rem_slots = prompt_slots[n_full * page_size : prompt_len] if rem > 0 else None
+            tail_page_idx = (
+                (rem_slots[0] // page_size).to(torch.int64).reshape(1)
+                if rem > 0
+                else None
+            )
 
             full_kv_layers = []
             kv_bytes = 0
             for buf in full_kv_pool.kv_buffer:
                 raw = buf.view(torch.uint8)
                 kv_bytes = int(raw.shape[-1])
-                num_buf_pages = int(raw.shape[0]) // page_size
-                raw_pages = raw[: num_buf_pages * page_size].reshape(
-                    num_buf_pages, page_size, kv_bytes
+                parts = []
+                if n_full > 0:
+                    num_buf_pages = int(raw.shape[0]) // page_size
+                    raw_pages = raw[: num_buf_pages * page_size].reshape(
+                        num_buf_pages, page_size, kv_bytes
+                    )
+                    parts.append(raw_pages[full_pages].cpu())
+                if rem > 0:
+                    raw_flat = raw.reshape(int(raw.shape[0]), -1)
+                    tail_page = torch.zeros((1, page_size, kv_bytes), dtype=torch.uint8)
+                    tail_page[0, :rem] = raw_flat[rem_slots].cpu()
+                    parts.append(tail_page)
+                full_kv_layers.append(
+                    torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]
                 )
-                full_kv_layers.append(raw_pages[full_pages].cpu())
             full_kv = torch.stack(full_kv_layers, dim=0)
 
+            if n_full > 0 and rem > 0:
+                all_pages = torch.cat([full_pages, tail_page_idx], dim=0)
+            elif rem > 0:
+                all_pages = tail_page_idx
+            else:
+                all_pages = full_pages
             idx_layers = []
             index_page_bytes = 0
             for ibuf in full_kv_pool.index_key_cache.buffer:
                 iraw = ibuf.view(torch.uint8)
                 index_page_bytes = int(iraw.shape[-1])
-                idx_layers.append(iraw[full_pages].cpu())
+                idx_layers.append(iraw[all_pages].cpu())
             full_index_k = torch.stack(idx_layers, dim=0)
 
-            swa_window = min(swa_window_cfg, slen)
-            tail_full_slots = live_full_slots[slen - swa_window : slen]
-            swa_slots = full_to_swa[tail_full_slots].to(torch.int64).clamp(min=0)
+            swa_window = min(swa_window_cfg, prompt_len)
+            tail_full_slots = prompt_slots[prompt_len - swa_window : prompt_len]
+            swa_slots = full_to_swa[tail_full_slots].to(torch.int64)
+            if bool((swa_slots <= 0).any().item()) and slen >= swa_window:
+                logger.warning(
+                    "[real_kv_seed] prompt SWA tail had %d non-positive slots at "
+                    "prompt_len=%d; falling back to live [:slen] window",
+                    int((swa_slots <= 0).sum().item()),
+                    prompt_len,
+                )
+                tail_full_slots = live_full_slots[slen - swa_window : slen]
+                swa_slots = full_to_swa[tail_full_slots].to(torch.int64)
+            swa_slots = swa_slots.clamp(min=0)
             swa_layers = []
             for sbuf in swa_kv_pool.kv_buffer:
                 sraw = sbuf.view(torch.uint8).reshape(int(sbuf.shape[0]), -1)
@@ -600,6 +640,7 @@ class _RealKvSeedDumper:
 
             self.docs.append(
                 {
+                    "doc_len": prompt_len,
                     "n_pages": n_pages,
                     "full_kv": full_kv,
                     "full_index_k": full_index_k,
@@ -611,12 +652,13 @@ class _RealKvSeedDumper:
                 }
             )
             logger.info(
-                "[real_kv_seed] captured doc %d/%d (req_pool_idx=%d, seq_len=%d, n_pages=%d)",
+                "[real_kv_seed] captured doc %d/%d (req_pool_idx=%d, doc_len=%d, n_pages=%d, rem=%d)",
                 len(self.docs),
                 target_docs,
                 ridx,
-                slen,
+                prompt_len,
                 n_pages,
+                rem,
             )
             if len(self.docs) >= target_docs:
                 self._flush_to_disk(dump_path, page_size, kv_pool)
@@ -627,7 +669,7 @@ class _RealKvSeedDumper:
 
         d0 = self.docs[0]
         payload = {
-            "schema_version": 1,
+            "schema_version": 2,
             "page_size": int(page_size),
             "kv_bytes_per_tok": int(d0["kv_bytes"]),
             "index_page_bytes": int(d0["index_page_bytes"]),
@@ -635,6 +677,7 @@ class _RealKvSeedDumper:
             "num_full_layers": int(d0["full_kv"].shape[0]),
             "num_swa_layers": int(d0["swa_kv"].shape[0]),
             "kv_dtype": str(getattr(kv_pool, "dtype", "")),
+            "doc_lens": [int(d["doc_len"]) for d in self.docs],
             "doc_pages": [int(d["n_pages"]) for d in self.docs],
             "full_kv": torch.cat([d["full_kv"] for d in self.docs], dim=1).contiguous(),
             "full_index_k": torch.cat(
@@ -654,9 +697,10 @@ class _RealKvSeedDumper:
         self.saved_path = dump_path
         self.docs.clear()
         logger.info(
-            "[real_kv_seed] saved %s (docs=%d, total_pages=%d, kv_dtype=%s)",
+            "[real_kv_seed] saved %s (schema=v2, docs=%d, doc_lens=%s, total_pages=%d, kv_dtype=%s)",
             dump_path,
             len(payload["doc_pages"]),
+            payload["doc_lens"],
             sum(payload["doc_pages"]),
             payload["kv_dtype"],
         )
