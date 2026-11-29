@@ -279,7 +279,9 @@ def _to_cpu_contig(t) -> torch.Tensor:
     return t.contiguous()
 
 
-def _assert_expert_block_sources_agree(module, local_rank: int, layer_id: int) -> None:
+def _assert_expert_block_sources_agree(
+    module, local_rank: int, layer_id: int, *, use_ep_rank: bool = False
+) -> None:
     """Fail loudly if the two "which experts are mine" answers disagree.
 
     Two different expressions are in play and only one of them decides what
@@ -327,7 +329,8 @@ def _assert_expert_block_sources_agree(module, local_rank: int, layer_id: int) -
     phys = meta.physical_to_logical_map
     if not 0 <= layer_id < phys.shape[0]:
         raise RuntimeError(f"CPU offload 专家映射缺少第 {layer_id} 层")
-    row = phys[layer_id, local_rank * n_phys : (local_rank + 1) * n_phys]
+    slice_rank = ep_rank if use_ep_rank else local_rank
+    row = phys[layer_id, slice_rank * n_phys : (slice_rank + 1) * n_phys]
     derived = {int(x) for x in row.tolist() if int(x) >= 0}
 
     if derived == authoritative:

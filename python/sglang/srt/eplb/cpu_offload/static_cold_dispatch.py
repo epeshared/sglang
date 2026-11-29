@@ -96,6 +96,7 @@ def begin_static_cold(
     capturing,
     gpu_lut=None,
     routing_scale: float = 1.0,
+    ep_rank=None,
 ):
     if hidden.shape[0] == 0:
         return None
@@ -103,7 +104,8 @@ def begin_static_cold(
     if gctx is None or not gctx.initialized or layer_id not in gctx._static_cold_luts:
         raise RuntimeError(f"静态冷专家 CUDA 路径未登记第 {layer_id} 层")
     local = runtime.static_cold_map.experts_per_rank
-    lo = runtime.local_rank * local
+    eff_ep_rank = runtime.local_rank if ep_rank is None else int(ep_rank)
+    lo = eff_ep_rank * local
     hi = lo + local - 1
     # Eager prefill beyond the decode graph rows uses the wide buffers, so each
     # chunk rereads the cold expert weights far fewer times per layer.

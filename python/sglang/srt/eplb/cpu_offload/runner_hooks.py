@@ -290,7 +290,10 @@ def validate_runner(runner):
     from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
     parallel = get_parallel()
-    if parallel.pp_size != 1 or parallel.moe_ep_size != parallel.tp_size:
+    ep_ok = parallel.moe_ep_size == parallel.tp_size or (
+        static and parallel.moe_ep_size == 1
+    )
+    if parallel.pp_size != 1 or not ep_ok:
         raise ValueError("动态 CPU 专家要求 PP=1，且专家并行数与张量并行数相同")
     if get_exec().moe.moe_a2a_backend != "none":
         raise ValueError(

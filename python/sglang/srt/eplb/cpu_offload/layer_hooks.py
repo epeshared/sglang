@@ -50,6 +50,7 @@ def begin_layer(layer, hidden_states, topk_output, *, site="moe.fused"):
             topk_weights=topk_output.topk_weights,
             gpu_lut=_static_cold_gpu_lut(layer),
             routing_scale=_cpu_routing_scale(layer),
+            ep_rank=int(getattr(layer, "moe_ep_rank", runtime.local_rank)),
         )
     else:
         context = begin_cpu_offload(

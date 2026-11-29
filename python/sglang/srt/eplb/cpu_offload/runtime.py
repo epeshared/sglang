@@ -203,9 +203,13 @@ def init_cpu_offload_runtime(
             return _runtime
 
         cold_map = StaticColdMap.load(map_path) if map_path else None
-        if cold_map is not None and cold_map.ep_size != world_size:
+        server_ep_size = getattr(server_args, "ep_size", None)
+        expected_ep = (
+            int(server_ep_size) if server_ep_size is not None else int(world_size)
+        )
+        if cold_map is not None and cold_map.ep_size != expected_ep:
             raise ValueError(
-                f"静态冷专家表 EP={cold_map.ep_size}，当前并行数为 {world_size}"
+                f"Static cold map ep_size={cold_map.ep_size} != expected ep_size={expected_ep}"
             )
         config = _build_config_from_server_args(
             server_args, static_rank=local_rank if cold_map is not None else None

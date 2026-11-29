@@ -133,6 +133,7 @@ class TritonRunnerCore(MoeRunnerCore):
         filter_expert = (
             self.config.num_experts is None
             or self.config.num_experts != self.config.num_local_experts
+            or int(quant_info.w13_weight.shape[0]) != int(self.config.num_experts)
         )
 
         out = _fused_moe_kernel_sequence(

@@ -344,6 +344,7 @@ def fused_experts(
     filter_expert = (
         moe_runner_config.num_experts is None
         or moe_runner_config.num_experts != moe_runner_config.num_local_experts
+        or int(w1.shape[0]) != int(moe_runner_config.num_experts)
     )
     if moe_runner_config.inplace:
         assert not moe_runner_config.no_combine, "no combine + inplace makes no sense"

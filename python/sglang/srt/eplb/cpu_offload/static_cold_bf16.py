@@ -91,28 +91,30 @@ def maybe_create_prepruned_bf16_weights(
 
     cold_map = runtime.static_cold_map
     rank = runtime.local_rank
+    expected_ep_rank = 0 if cold_map.ep_size == 1 else rank
     layer_id = getattr(layer, "layer_id", None)
     moe_ep_rank = getattr(layer, "moe_ep_rank", None)
     if (
         not isinstance(layer_id, int)
         or not 0 <= layer_id < len(cold_map.layers)
-        or not 0 <= rank < cold_map.ep_size
         or moe_ep_rank is None
+        or not 0 <= expected_ep_rank < cold_map.ep_size
+        or int(moe_ep_rank) != expected_ep_rank
         or num_experts != cold_map.experts_per_rank
         or int(mrc.num_experts) != cold_map.num_experts
         or int(mrc.top_k) != cold_map.topk
-        or int(moe_ep_rank) * num_experts != rank * num_experts
     ):
         return False
 
-    partition = cold_map.layers[layer_id][rank]
+    ep_rank = int(moe_ep_rank)
+    partition = cold_map.layers[layer_id][ep_rank]
     if not partition.cold or not partition.kept:
         return False
 
     n_kept = len(partition.kept)
     n_cold = len(partition.cold)
     w13_up_dim = 2 * intermediate_size_per_partition
-    offset = rank * num_experts
+    offset = ep_rank * num_experts
 
     w13_weight = torch.nn.Parameter(
         torch.empty(n_kept, w13_up_dim, hidden_size, dtype=params_dtype),
@@ -265,14 +267,17 @@ def maybe_offload_bf16_static_cold(layer) -> bool:
 
     cold_map = runtime.static_cold_map
     rank = runtime.local_rank
+    expected_ep_rank = 0 if cold_map.ep_size == 1 else rank
+    ep_rank = int(layer.moe_ep_rank)
     num_experts = int(layer.num_local_experts)
-    offset = int(layer.moe_ep_rank) * num_experts
+    offset = ep_rank * num_experts
     mrc = layer.moe_runner_config
     if (
         num_experts != cold_map.experts_per_rank
         or int(mrc.top_k) != cold_map.topk
         or layer.dispatcher.num_experts != cold_map.num_experts
-        or offset != rank * num_experts
+        or ep_rank != expected_ep_rank
+        or not 0 <= ep_rank < cold_map.ep_size
         or not 0 <= layer_id < len(cold_map.layers)
     ):
         raise ValueError(f"第 {layer_id} 层 rank {rank} 的权重布局与冷表不一致")
@@ -290,7 +295,7 @@ def maybe_offload_bf16_static_cold(layer) -> bool:
     if w13.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
         raise ValueError(f"第 {layer_id} 层专家权重不是 BF16")
 
-    partition = cold_map.layers[layer_id][rank]
+    partition = cold_map.layers[layer_id][ep_rank]
     if partition.cold and skip_weight_upload():
         raise ValueError("Static cold offload requires uploading cold weights to CPU")
 
@@ -327,7 +332,7 @@ def maybe_offload_bf16_static_cold(layer) -> bool:
 
         engine = runtime.engine
         engine.init_runtime()
-        _assert_expert_block_sources_agree(layer, rank, layer_id)
+        _assert_expert_block_sources_agree(layer, rank, layer_id, use_ep_rank=True)
         spec = LayerSpec(
             layer_id=layer_id,
             num_experts=len(partition.cold),
@@ -392,7 +397,7 @@ def maybe_offload_bf16_static_cold(layer) -> bool:
 
     engine = runtime.engine
     engine.init_runtime()
-    _assert_expert_block_sources_agree(layer, rank, layer_id)
+    _assert_expert_block_sources_agree(layer, rank, layer_id, use_ep_rank=True)
     spec = LayerSpec(
         layer_id=layer_id,
         num_experts=len(partition.cold),

@@ -73,6 +73,7 @@ def begin_cpu_offload(
     topk_weights: torch.Tensor,
     gpu_lut: Optional[torch.Tensor] = None,
     routing_scale: float = 1.0,
+    ep_rank: Optional[int] = None,
 ) -> Optional[dict]:
     """Mode-B opt-in hook.
 
@@ -103,6 +104,7 @@ def begin_cpu_offload(
             capturing,
             gpu_lut=gpu_lut,
             routing_scale=routing_scale,
+            ep_rank=ep_rank,
         )
     if capturing:
         if _MOE_TRACE:
