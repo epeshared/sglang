@@ -178,6 +178,7 @@ class Memory(msgspec.Struct):
                 "shm",
                 "tensorcast",
                 "seaweedfs",
+                "intel_accel",
             ],
         ),
     ] = None

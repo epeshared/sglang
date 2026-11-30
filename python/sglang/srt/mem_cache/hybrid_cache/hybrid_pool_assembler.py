@@ -312,6 +312,41 @@ def _swa_allocation_callbacks(allocator) -> dict:
     return dict(device_alloc_fn=allocator.alloc, device_free_fn=allocator.free)
 
 
+def _full_pool_has_sidecars(full_kv_pool: Any) -> bool:
+    """Return True when ``full_kv_pool`` declares sidecar device pools (e.g. DSA indexer)."""
+    get_infos = getattr(full_kv_pool, "get_device_pool_infos", None)
+    if not callable(get_infos):
+        return False
+    infos = get_infos()
+    return isinstance(infos, tuple) and any(
+        getattr(info, "pool_name", None) != PoolName.KV for info in infos
+    )
+
+
+def _reserve_sidecar_index_share(
+    kv_host_size: float, config: HostPoolGroupConfig
+) -> float:
+    """Reserve sidecar host bytes (e.g. DSA indexer) within ``kv_host_size``."""
+    sidecar_bytes = sum(
+        buffer.nbytes
+        for sidecar in config.sidecars
+        for buffer in sidecar.buffer_info.buffers
+    )
+    if sidecar_bytes <= 0:
+        return kv_host_size
+    kv_info = config.pool_infos[PoolName.KV].buffer_info
+    kv_only_bytes = 0
+    if isinstance(kv_info, MLABufferInfo) and isinstance(kv_info.buffers, tuple):
+        kv_only_bytes = sum(buffer.nbytes for buffer in kv_info.buffers)
+    elif isinstance(kv_info, MHABufferInfo):
+        kv_only_bytes = sum(b.nbytes for b in kv_info.buffers.k) + sum(
+            b.nbytes for b in kv_info.buffers.v
+        )
+    if kv_only_bytes <= 0:
+        return kv_host_size
+    return kv_host_size * (kv_only_bytes / (kv_only_bytes + sidecar_bytes))
+
+
 def build_hybrid_swa_group(
     *,
     page_size: int,
@@ -329,8 +364,8 @@ def build_hybrid_swa_group(
     mtp_swa_full_device_pools: tuple[Any, ...] = (),
     transfer_layer_id_max: Optional[int] = None,
 ) -> HostPoolGroup:
-    """Anchor (full) + SWA host pool group for a hybrid-SWA device pool that
-    is not unified (a unified pool's stack is `build_unified_host_stack`)."""
+    """Anchor (full) + optional full sidecars (e.g. DSA indexer) + SWA host pool group
+    for a hybrid-SWA device pool that is not unified."""
     if transfer_layer_id_max is None:
         transfer_layer_id_max = (
             max(full_layer_mapping.keys() | swa_layer_mapping.keys()) + 1
@@ -341,11 +376,26 @@ def build_hybrid_swa_group(
             (full_kv_pool, *mtp_full_device_pools),
             mtp_swa_full_device_pools,
         )
+    sidecar_config: Optional[HostPoolGroupConfig] = None
+    if _full_pool_has_sidecars(full_kv_pool):
+        sidecar_config = prepare_host_pool_config(
+            root=full_kv_pool,
+            full_layer_mapping=full_layer_mapping,
+            transfer_layer_id_max=transfer_layer_id_max,
+            transfer_page_size=page_size,
+            packed_draft_device_pools=mtp_full_device_pools,
+        )
+        if kv_host_size is not None:
+            kv_host_size = _reserve_sidecar_index_share(kv_host_size, sidecar_config)
     kv_host_pool = build_kv_host_pool(
-        kv_pool=full_kv_pool,
+        kv_pool=sidecar_config.root if sidecar_config is not None else full_kv_pool,
         page_size=page_size,
         host_size=kv_host_size,
-        mtp_draft_device_pools=mtp_full_device_pools,
+        mtp_draft_device_pools=(
+            sidecar_config.packed_draft_device_pools
+            if sidecar_config is not None
+            else mtp_full_device_pools
+        ),
         pool_label="full",
     )
     swa_host_pool = build_kv_host_pool(
@@ -355,13 +405,6 @@ def build_hybrid_swa_group(
         mtp_draft_device_pools=mtp_swa_device_pools,
         pool_label="swa",
     )
-    if mtp_full_device_pools:
-        full_layer_mapping = with_packed_draft_layer_mapping(
-            full_layer_mapping,
-            transfer_layer_start=transfer_layer_id_max,
-            target_device_layer_num=full_kv_pool.layer_num,
-            draft_layer_num=len(mtp_full_device_pools),
-        )
     if mtp_swa_device_pools:
         swa_layer_mapping = with_packed_draft_layer_mapping(
             swa_layer_mapping,
@@ -369,8 +412,19 @@ def build_hybrid_swa_group(
             target_device_layer_num=swa_kv_pool.layer_num,
             draft_layer_num=len(mtp_swa_device_pools),
         )
-    group = HostPoolGroup(
-        [
+    if sidecar_config is not None:
+        full_entries = _build_pool_entries(
+            config=sidecar_config, root_host_pool=kv_host_pool
+        )
+    else:
+        if mtp_full_device_pools:
+            full_layer_mapping = with_packed_draft_layer_mapping(
+                full_layer_mapping,
+                transfer_layer_start=transfer_layer_id_max,
+                target_device_layer_num=full_kv_pool.layer_num,
+                draft_layer_num=len(mtp_full_device_pools),
+            )
+        full_entries = [
             build_pool_entry(
                 name=PoolName.KV,
                 host_pool=kv_host_pool,
@@ -380,7 +434,11 @@ def build_hybrid_swa_group(
                 + len(mtp_full_device_pools),
                 is_anchor=True,
                 packed_draft_device_pools=mtp_full_device_pools,
-            ),
+            )
+        ]
+    group = HostPoolGroup(
+        [
+            *full_entries,
             build_pool_entry(
                 name=PoolName.SWA,
                 host_pool=swa_host_pool,
@@ -476,6 +534,18 @@ def _mtp_swa_sidecar_specs(group: HostPoolGroup) -> list[SidecarPoolSpec]:
     if PoolName.DRAFT_SWA not in group.entry_map:
         return []
     return [SidecarPoolSpec(PoolName.DRAFT_SWA, indices_from_pool=PoolName.KV)]
+
+
+def _swa_sidecar_specs(group: HostPoolGroup) -> list[SidecarPoolSpec]:
+    """Return KV-indexed sidecar specs (e.g. DSA INDEXER and DRAFT_SWA) in an SWA group."""
+    entry_map = getattr(group, "entry_map", None)
+    if not isinstance(entry_map, dict):
+        return _mtp_swa_sidecar_specs(group)
+    return [
+        SidecarPoolSpec(name, indices_from_pool=PoolName.KV)
+        for name in entry_map
+        if name not in (PoolName.KV, PoolName.SWA)
+    ]
 
 
 def build_hybrid_swa_stack(
@@ -2292,6 +2362,19 @@ class _SwaStrategy(StackStrategy):
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
         )
+        sidecars = _swa_sidecar_specs(host_pool_group)
+        device_pool_names = None
+        if _full_pool_has_sidecars(kvcache.full_kv_pool):
+            device_pool_names = (
+                *(
+                    info.pool_name
+                    for info in kvcache.full_kv_pool.get_device_pool_infos()
+                ),
+                PoolName.SWA,
+            )
+            pools_desc = " + ".join(name.value.upper() for name in device_pool_names)
+        else:
+            pools_desc = "Full + SWA"
         return StackBuildResult(
             host_pool_group=host_pool_group,
             cache_controller=cache_controller,
@@ -2299,8 +2382,9 @@ class _SwaStrategy(StackStrategy):
                 ComponentType.FULL: host_pool_group.get_pool(PoolName.KV),
                 ComponentType.SWA: host_pool_group.get_pool(PoolName.SWA),
             },
-            pools_desc="Full + SWA",
-            sidecars=_mtp_swa_sidecar_specs(host_pool_group),
+            pools_desc=pools_desc,
+            sidecars=sidecars,
+            device_pool_names=device_pool_names,
         )
 
 
