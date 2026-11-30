@@ -178,8 +178,12 @@ class TestIntelAccelNativeArena(unittest.TestCase):
                 self.assertTrue(torch.equal(s, d))
             stats_after = arena.get_stats()
             if stats_after["iaa_wq_count"] > 0:
+                self.assertEqual(stats_after["iaa_compress_ops"], n)
+                self.assertEqual(stats_after["iaa_compress_fallback_ops"], 0)
                 self.assertEqual(stats_after["iaa_decompress_ops"], n)
                 self.assertEqual(stats_after["iaa_fallback_ops"], 0)
+                self.assertEqual(stats_after["iaa_last_comp_status"], 0)
+                self.assertEqual(stats_after["iaa_last_decomp_status"], 0)
         finally:
             arena.close()
 

@@ -581,7 +581,8 @@ class HiCacheIntelAccel(HiCacheStorage):
                 logger.info(
                     "HiCacheIntelAccel closing (tp=%d): put_pages=%d get_hits=%d "
                     "get_misses=%d evictions=%d raw=%.1fMB stored=%.1fMB "
-                    "idx_ratio=%.2fx iaa_ops=%d iaa_fb=%d dsa_ops=%d dsa_fb=%d",
+                    "idx_ratio=%.2fx iaa_comp=%d/%d iaa_decomp=%d/%d "
+                    "iaa_err=0x%x/0x%x dsa_ops=%d dsa_fb=%d",
                     self.storage_config.tp_rank,
                     stats.get("put_pages", 0),
                     stats.get("get_hits", 0),
@@ -590,8 +591,12 @@ class HiCacheIntelAccel(HiCacheStorage):
                     stats.get("raw_bytes_written", 0) / 1e6,
                     stats.get("stored_bytes_written", 0) / 1e6,
                     stats.get("indexer_compression_ratio", 1.0),
+                    stats.get("iaa_compress_ops", 0),
+                    stats.get("iaa_compress_fallback_ops", 0),
                     stats.get("iaa_decompress_ops", 0),
                     stats.get("iaa_fallback_ops", 0),
+                    stats.get("iaa_last_comp_status", 0),
+                    stats.get("iaa_last_decomp_status", 0),
                     stats.get("dsa_ops", 0),
                     stats.get("dsa_fallback_ops", 0),
                 )
